@@ -3,6 +3,7 @@
 > *"When winter fog or severe cold delays a vaccine van, Frostwatch helps frontline health workers understand temperature risk and record auditable operational decisions."*
 
 ---
+![Uploading image.png…]()
 
 ## 1. Project Overview
 
