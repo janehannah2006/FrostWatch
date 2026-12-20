@@ -102,6 +102,9 @@ class FogScenarioSimulator:
         max_temp_c: float | None = None,
         preset: str = "fog_delay",
         shipment_id: str | None = None,
+        ambient_temp_c: float | None = None,
+        delay_minutes: int | None = None,
+        vary_ambient: bool = False,
     ) -> GeneratedScenario:
         """Generate a new deterministic replay with fresh UTC timestamps and unique IDs."""
         now_utc = self._normalize_utc(reference_time or datetime.now(timezone.utc))
@@ -132,9 +135,16 @@ class FogScenarioSimulator:
         readings: List[Reading] = []
         seen_elapsed: set[int] = set()
 
-        ambient_temp_c = PRESET_AMBIENT_TEMP_C.get(
-            preset, self.config.ambient_temp_c
+        base_ambient_temp_c = float(
+            ambient_temp_c
+            if ambient_temp_c is not None
+            else PRESET_AMBIENT_TEMP_C.get(preset, self.config.ambient_temp_c)
         )
+        effective_delay_minutes = int(
+            delay_minutes if delay_minutes is not None else self.config.delay_minutes
+        )
+        if effective_delay_minutes < 0:
+            raise ValueError("delay_minutes must be non-negative")
         shipment_status = PRESET_SHIPMENT_STATUS.get(preset, "DELAYED_IN_FOG")
 
         for index, temp_c in enumerate(sequence):
@@ -142,6 +152,12 @@ class FogScenarioSimulator:
             if elapsed_minutes in seen_elapsed:
                 raise ValueError(f"Duplicate elapsed_minutes detected: {elapsed_minutes}")
             seen_elapsed.add(elapsed_minutes)
+
+            if vary_ambient:
+                midpoint = max(0.0, (num_readings - 1) / 2.0)
+                step_ambient = round(base_ambient_temp_c + (midpoint - index) * 0.2, 1)
+            else:
+                step_ambient = base_ambient_temp_c
 
             reading_time = start_time + timedelta(minutes=elapsed_minutes)
             readings.append(
@@ -152,13 +168,13 @@ class FogScenarioSimulator:
                     timestamp=reading_time,
                     elapsed_minutes=elapsed_minutes,
                     temp_c=float(temp_c),
-                    ambient_c=float(ambient_temp_c),
+                    ambient_c=float(step_ambient),
                     reading_source=SIMULATED_READING_SOURCE,
                     sensor_id=f"SIM-{preset.upper()}",
                 )
             )
 
-        eta_utc = now_utc + timedelta(minutes=self.config.delay_minutes)
+        eta_utc = now_utc + timedelta(minutes=effective_delay_minutes)
         shipment = Shipment(
             shipment_id=effective_shipment_id,
             vaccine_type=self.config.vaccine_type,
@@ -169,7 +185,7 @@ class FogScenarioSimulator:
             destination=self.config.destination,
             created_at=now_utc,
             active_replay_id=active_replay_id,
-            delay_minutes=self.config.delay_minutes,
+            delay_minutes=effective_delay_minutes,
             is_simulated=True,
         )
 

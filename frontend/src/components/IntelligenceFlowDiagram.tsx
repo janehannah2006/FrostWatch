@@ -77,7 +77,7 @@ const ARCH_BLOCKS: ArchBlock[] = [
     step: 4,
     id: 'ai-agent',
     title: 'STRANDS AI AGENT',
-    tech: 'Amazon Bedrock',
+    tech: 'Groq API (openai/gpt-oss-20b)',
     summary: 'Interprets evidence and explains operational options.',
     icon: Sparkles,
     pastelBg: 'bg-[#F3E8FF]',
@@ -465,13 +465,20 @@ export const IntelligenceFlowDiagram: React.FC<IntelligenceFlowDiagramProps> = (
                     </span>
                   </div>
                   <p className="text-xs sm:text-sm text-[#16263D] leading-relaxed">
-                    {assessment.available_evidence.slice(2).join(' ') ||
-                      assessment.available_evidence.join(' ')}
+                    {(Array.isArray(assessment.available_evidence)
+                      ? assessment.available_evidence
+                      : []
+                    )
+                      .slice(2)
+                      .join(' ') ||
+                      (Array.isArray(assessment.available_evidence)
+                        ? assessment.available_evidence.join(' ')
+                        : '')}
                   </p>
                   {activeStage !== null && activeStage >= 4 && (
                     <p className="text-[11px] text-[#4C627D]">
                       Simulation only (not persisted to shipment telemetry). Flow
-                      continues to Strands AI Agent + Amazon Bedrock (when
+                      continues to Strands AI Agent + Groq API (when
                       configured) and Health Worker verification—no automated
                       medical sign-off occurs.
                     </p>

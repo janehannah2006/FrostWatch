@@ -99,3 +99,32 @@ def test_all_existing_and_freeze_risk_presets_generate_replays(
     scenario = FogScenarioSimulator().generate_replay(preset=preset_name)
     assert len(scenario.readings) == expected_count
     assert [r.temp_c for r in scenario.readings] == list(PRESET_SEQUENCES_C[preset_name])
+
+
+def test_configurable_ambient_delay_and_unique_replays():
+    simulator = FogScenarioSimulator()
+    ref_time = datetime(2026, 12, 20, 6, 0, 0, tzinfo=timezone.utc)
+    s1 = simulator.generate_replay(
+        reference_time=ref_time,
+        preset="fog_delay",
+        ambient_temp_c=-4.5,
+        delay_minutes=75,
+        vary_ambient=True,
+    )
+    s2 = simulator.generate_replay(
+        reference_time=ref_time,
+        preset="fog_delay",
+        ambient_temp_c=-4.5,
+        delay_minutes=75,
+        vary_ambient=True,
+    )
+
+    assert s1.replay_id != s2.replay_id
+    assert s1.shipment.delay_minutes == 75
+    assert len(s1.readings) == 9
+    timestamps = [r.timestamp for r in s1.readings]
+    assert timestamps == sorted(timestamps)
+    assert len(set(timestamps)) == 9
+    ambients = [r.ambient_c for r in s1.readings]
+    assert len(set(ambients)) > 1
+    assert ambients[0] > ambients[-1]

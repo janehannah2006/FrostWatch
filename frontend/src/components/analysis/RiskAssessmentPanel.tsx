@@ -19,9 +19,24 @@ export const RiskAssessmentPanel: React.FC<RiskAssessmentPanelProps> = ({
   assessment,
 }) => {
   const theme = getRiskBadgeTheme(assessment.risk_state);
+  const excursions = Array.isArray(assessment.excursions_detected)
+    ? assessment.excursions_detected
+    : [];
+  const evidenceList = Array.isArray(assessment.available_evidence)
+    ? assessment.available_evidence
+    : [];
+  const missingList = Array.isArray(assessment.missing_information)
+    ? assessment.missing_information
+    : [];
+  const limitationsList = Array.isArray(assessment.limitations)
+    ? assessment.limitations
+    : [];
+  const trendDirection =
+    assessment.temperature_trend?.direction ?? 'insufficient_data';
+  const trendRate = assessment.temperature_trend?.rate_c_per_hour ?? null;
 
   const renderTrendIcon = () => {
-    switch (assessment.temperature_trend.direction) {
+    switch (trendDirection) {
       case 'cooling':
         return <TrendingDown className="h-4 w-4 text-[#3B64A6]" />;
       case 'warming':
@@ -34,7 +49,7 @@ export const RiskAssessmentPanel: React.FC<RiskAssessmentPanelProps> = ({
   };
 
   const excursionTileTheme =
-    assessment.excursions_detected.length > 0
+    excursions.length > 0
       ? 'border-[#EBA8A8] bg-[#FCE6E6]'
       : assessment.is_stale
         ? 'border-[#EBC87B] bg-[#FFF1D6]'
@@ -76,11 +91,11 @@ export const RiskAssessmentPanel: React.FC<RiskAssessmentPanelProps> = ({
               </div>
               <div className="mt-1.5 flex items-center gap-2 text-sm font-bold capitalize text-[#26364A]">
                 {renderTrendIcon()}
-                <span>{assessment.temperature_trend.direction.replace(/_/g, ' ')}</span>
+                <span>{trendDirection.replace(/_/g, ' ')}</span>
               </div>
               <div className="mt-1 text-xs font-medium text-[#68788C]">
-                {assessment.temperature_trend.rate_c_per_hour !== null
-                  ? `${assessment.temperature_trend.rate_c_per_hour >= 0 ? '+' : ''}${assessment.temperature_trend.rate_c_per_hour.toFixed(2)}°C / hr`
+                {typeof trendRate === 'number'
+                  ? `${trendRate >= 0 ? '+' : ''}${trendRate.toFixed(2)}°C / hr`
                   : 'Insufficient samples'}
               </div>
             </div>
@@ -108,7 +123,7 @@ export const RiskAssessmentPanel: React.FC<RiskAssessmentPanelProps> = ({
                 Excursions &amp; Freshness
               </div>
               <div className="mt-1.5 text-sm font-bold text-[#26364A]">
-                {assessment.excursions_detected.length} excursion(s)
+                {excursions.length} excursion(s)
               </div>
               <div className="mt-1 text-xs font-medium text-[#26364A]/80">
                 {assessment.is_stale ? 'Stale data' : 'Current'} ·{' '}
@@ -124,7 +139,7 @@ export const RiskAssessmentPanel: React.FC<RiskAssessmentPanelProps> = ({
                 Available Evidence
               </h4>
               <ul className="mt-2 space-y-1.5 text-xs leading-relaxed text-[#26364A]">
-                {assessment.available_evidence.map((item, idx) => (
+                {evidenceList.map((item, idx) => (
                   <li key={idx} className="flex items-start gap-2">
                     <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[#359460]" />
                     <span>{item}</span>
@@ -139,13 +154,13 @@ export const RiskAssessmentPanel: React.FC<RiskAssessmentPanelProps> = ({
                 Missing Information &amp; Limitations
               </h4>
               <ul className="mt-2 space-y-1.5 text-xs leading-relaxed text-[#26364A]">
-                {assessment.missing_information.map((item, idx) => (
+                {missingList.map((item, idx) => (
                   <li key={`miss-${idx}`} className="flex items-start gap-2">
                     <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[#D68B1B]" />
                     <span>{item}</span>
                   </li>
                 ))}
-                {assessment.limitations.map((item, idx) => (
+                {limitationsList.map((item, idx) => (
                   <li key={`lim-${idx}`} className="flex items-start gap-2 text-[#68788C]">
                     <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[#68788C]" />
                     <span>{item}</span>

@@ -41,6 +41,7 @@ import { SimulationRunStatus } from '../hooks/useFrostwatchDashboard';
 import {
   AgentAnalysisResult,
   Decision,
+  HardwareStatus,
   Reading,
   ResponseOption,
   ResponseOptionCode,
@@ -85,6 +86,8 @@ interface OperationalDashboardProps {
   responseOptions: ResponseOption[];
   agentAnalysis: AgentAnalysisResult | null;
   decisions: Decision[];
+  hardwareStatus?: HardwareStatus | null;
+  hardwareReadings?: Reading[];
   selectedOption: ResponseOptionCode | null;
   onSelectOption: (code: ResponseOptionCode) => void;
   loading: boolean;
@@ -100,11 +103,19 @@ interface OperationalDashboardProps {
   setApprovalError: (msg: string | null) => void;
   replayBanner: string | null;
   latestSavedDecision: Decision | null;
-  onReplayScenario: () => Promise<unknown>;
+  onReplayScenario: (options?: {
+    preset?: SimulationPreset;
+    minTemp?: number;
+    maxTemp?: number;
+    ambientTemp?: number;
+    delayMinutes?: number;
+    varyAmbient?: boolean;
+  }) => Promise<unknown>;
   onStartLiveSimulation: (
     preset: Exclude<SimulationPreset, 'interactive'>,
     minTemp: number,
-    maxTemp: number
+    maxTemp: number,
+    options?: { ambientTemp?: number; delayMinutes?: number }
   ) => Promise<void>;
   onPauseSimulation: () => void;
   onResumeSimulation: () => void;
@@ -141,6 +152,8 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
   responseOptions,
   agentAnalysis,
   decisions,
+  hardwareStatus = null,
+  hardwareReadings = [],
   selectedOption,
   onSelectOption,
   loading,
@@ -166,10 +179,15 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
   onTriggerAnalysis,
   onSubmitApproval,
 }) => {
+  const safeReadings = Array.isArray(readings) ? readings : [];
+  const safeResponseOptions = Array.isArray(responseOptions) ? responseOptions : [];
+  const safeDecisions = Array.isArray(decisions) ? decisions : [];
+  const safeHardwareReadings = Array.isArray(hardwareReadings) ? hardwareReadings : [];
+
   const [activeTab, setActiveTab] = useState<PortalTabId>(initialTab);
   const [showAmbient, setShowAmbient] = useState<boolean>(true);
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
-  const [visibleCount, setVisibleCount] = useState<number>(readings.length || 9);
+  const [visibleCount, setVisibleCount] = useState<number>(safeReadings.length || 9);
   const [isAnimatingReplay, setIsAnimatingReplay] = useState<boolean>(false);
 
   // Approval form state
@@ -183,9 +201,9 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
 
   useEffect(() => {
     if (!isAnimatingReplay) {
-      setVisibleCount(readings.length);
+      setVisibleCount(safeReadings.length);
     }
-  }, [readings.length, isAnimatingReplay]);
+  }, [safeReadings.length, isAnimatingReplay]);
 
   useEffect(() => {
     setConfirmed(false);
@@ -193,16 +211,16 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
   }, [shipment?.active_replay_id]);
 
   useEffect(() => {
-    if (!isAnimatingReplay || readings.length === 0) return;
+    if (!isAnimatingReplay || safeReadings.length === 0) return;
 
     const timer = window.setInterval(() => {
       setVisibleCount((prev) => {
-        if (prev >= readings.length) {
+        if (prev >= safeReadings.length) {
           setIsAnimatingReplay(false);
-          return readings.length;
+          return safeReadings.length;
         }
         const next = prev + 1;
-        if (next >= readings.length) {
+        if (next >= safeReadings.length) {
           setIsAnimatingReplay(false);
         }
         return next;
@@ -210,7 +228,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
     }, 280);
 
     return () => window.clearInterval(timer);
-  }, [isAnimatingReplay, readings.length]);
+  }, [isAnimatingReplay, safeReadings.length]);
 
   const handleReplayClick = async () => {
     setActiveTab('monitoring');
@@ -219,7 +237,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
     const started = await onReplayScenario();
     if (!started) {
       setIsAnimatingReplay(false);
-      setVisibleCount(readings.length);
+      setVisibleCount(safeReadings.length);
     }
   };
 
@@ -252,15 +270,15 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
   };
 
   const effectiveOptionCode: ResponseOptionCode =
-    selectedOption ?? responseOptions[0]?.option_code ?? 'SEND_BACKUP_EQUIPMENT';
+    selectedOption ?? safeResponseOptions[0]?.option_code ?? 'SEND_BACKUP_EQUIPMENT';
   const activeOptionObj =
-    responseOptions.find((o) => o.option_code === effectiveOptionCode) ??
-    responseOptions[0] ??
+    safeResponseOptions.find((o) => o.option_code === effectiveOptionCode) ??
+    safeResponseOptions[0] ??
     null;
 
-  const visibleReadings = readings.slice(0, Math.max(0, visibleCount));
-  const lowerLimit = shipment?.min_temp ?? 2.0;
-  const upperLimit = shipment?.max_temp ?? 8.0;
+  const visibleReadings = safeReadings.slice(0, Math.max(0, visibleCount));
+  const lowerLimit = typeof shipment?.min_temp === 'number' ? shipment.min_temp : 2.0;
+  const upperLimit = typeof shipment?.max_temp === 'number' ? shipment.max_temp : 8.0;
   const currentTemp = latestReading?.temp_c ?? riskAssessment?.current_temp_c ?? null;
   const ambientTemp = latestReading?.ambient_c ?? null;
   const distanceToLower = riskAssessment?.distance_to_min_c ?? null;
@@ -272,7 +290,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
 
-  const allPlotTemps = readings.flatMap((r) =>
+  const allPlotTemps = safeReadings.flatMap((r) =>
     showAmbient ? [r.temp_c, r.ambient_c] : [r.temp_c]
   );
   const yMin =
@@ -291,9 +309,9 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
     yTicks.push(t);
   }
 
-  const totalCount = Math.max(readings.length, 2);
+  const totalCount = Math.max(safeReadings.length, 2);
   const xForIndex = (idx: number) =>
-    readings.length <= 1
+    safeReadings.length <= 1
       ? pad.left + plotW / 2
       : pad.left + (idx / (totalCount - 1)) * plotW;
   const yForTemp = (temp: number) =>
@@ -360,9 +378,94 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
       ? 'bg-[#CCFBF1] text-[#0F766E]'
       : 'bg-[#FFFBEB] text-[#92400E]';
 
+  const activeAgentAnalysis =
+    agentAnalysis &&
+    (!agentAnalysis.replay_id ||
+      !shipment?.active_replay_id ||
+      agentAnalysis.replay_id === shipment.active_replay_id)
+      ? agentAnalysis
+      : null;
+
   const isAgentConfigured =
-    agentAnalysis?.configured === true && agentAnalysis.status === 'completed';
-  const isAgentError = agentAnalysis?.status === 'error';
+    activeAgentAnalysis?.configured === true &&
+    activeAgentAnalysis.status === 'completed';
+  const isAgentError = activeAgentAnalysis?.status === 'error';
+
+  const trend = riskAssessment?.temperature_trend;
+  const hasValidTrendRate =
+    trend !== undefined &&
+    trend.direction !== 'insufficient_data' &&
+    trend.rate_c_per_hour !== null &&
+    trend.rate_c_per_hour !== undefined;
+  const trendLabel = !trend
+    ? 'Pending'
+    : trend.direction === 'insufficient_data'
+      ? 'Insufficient data'
+      : riskAssessment?.is_stale
+        ? `Historical (stale) ${trend.direction}`
+        : trend.direction;
+  const trendRateDisplay = hasValidTrendRate
+    ? `${trend.rate_c_per_hour! >= 0 ? '+' : ''}${trend.rate_c_per_hour!.toFixed(2)}°C / hr`
+    : 'Insufficient data';
+
+  const dedupeNotes = (items: string[]): string[] => {
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const raw of items) {
+      const normalized = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      result.push(raw);
+    }
+    return result;
+  };
+
+  const rawMissingInfo =
+    isAgentConfigured &&
+    Array.isArray(activeAgentAnalysis?.missing_information) &&
+    activeAgentAnalysis.missing_information.length > 0
+      ? activeAgentAnalysis.missing_information
+      : (Array.isArray(riskAssessment?.missing_information)
+          ? riskAssessment.missing_information
+          : []);
+  const dedupedAiMissingInfo = dedupeNotes(rawMissingInfo);
+  const missingInfoNormalizedSet = new Set(
+    dedupedAiMissingInfo.map((s) => s.trim().toLowerCase().replace(/\s+/g, ' '))
+  );
+  const dedupedAiLimitations = dedupeNotes(
+    Array.isArray(activeAgentAnalysis?.uncertainty_and_limitations)
+      ? activeAgentAnalysis.uncertainty_and_limitations
+      : (Array.isArray(riskAssessment?.limitations)
+          ? riskAssessment.limitations
+          : [])
+  ).filter(
+    (s) => !missingInfoNormalizedSet.has(s.trim().toLowerCase().replace(/\s+/g, ' '))
+  );
+
+  const safeExcursions = Array.isArray(riskAssessment?.excursions_detected)
+    ? riskAssessment.excursions_detected
+    : [];
+  const safeAvailableEvidence = Array.isArray(riskAssessment?.available_evidence)
+    ? riskAssessment.available_evidence
+    : [];
+  const safeRiskMissingInfo = Array.isArray(riskAssessment?.missing_information)
+    ? riskAssessment.missing_information
+    : [];
+  const safeRiskLimitations = Array.isArray(riskAssessment?.limitations)
+    ? riskAssessment.limitations
+    : [];
+  const safeAgentFindings = Array.isArray(activeAgentAnalysis?.findings)
+    ? activeAgentAnalysis.findings
+    : [];
+  const safeAgentEvidence = Array.isArray(activeAgentAnalysis?.evidence_retrieved)
+    ? activeAgentAnalysis.evidence_retrieved
+    : [];
+  const safeAgentOptions = Array.isArray(activeAgentAnalysis?.recommended_options)
+    ? activeAgentAnalysis.recommended_options
+    : [];
+  const safeAgentSetupSteps = Array.isArray(activeAgentAnalysis?.required_setup_steps)
+    ? activeAgentAnalysis.required_setup_steps
+    : [];
 
   const renderTrendIcon = () => {
     switch (riskAssessment?.temperature_trend.direction) {
@@ -371,8 +474,10 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
       case 'stable':
         return <Minus className="w-5 h-5 text-[#0D9488]" />;
       case 'cooling':
-      default:
         return <TrendingDown className="w-5 h-5 text-[#2563EB]" />;
+      case 'insufficient_data':
+      default:
+        return <HelpCircle className="w-5 h-5 text-[#D97706]" />;
     }
   };
 
@@ -509,7 +614,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                             : 'bg-[#EDF4FF] text-[#4C627D]'
                         }`}
                       >
-                        {decisions.length}
+                        {safeDecisions.length}
                       </span>
                     )}
                   </button>
@@ -723,13 +828,14 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                   >
                     <SimulationCentrePanel
                       shipment={shipment}
-                      readings={readings}
+                      readings={safeReadings}
                       riskAssessment={riskAssessment}
                       simStatus={simStatus}
                       simPreset={simPreset}
                       simStepIndex={simStepIndex}
                       simSubmitting={simSubmitting}
                       onStartLiveSimulation={onStartLiveSimulation}
+                      onRunFullScenario={onReplayScenario}
                       onPauseSimulation={onPauseSimulation}
                       onResumeSimulation={onResumeSimulation}
                       onResetSimulation={onResetSimulation}
@@ -774,7 +880,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                             )}
                           </div>
                           <p className="text-xs sm:text-sm text-[#5A718E] mt-0.5">
-                            {readings.length} reading(s) · Shipment {shipment.shipment_id}{' '}
+                            {safeReadings.length} reading(s) · Shipment {shipment.shipment_id}{' '}
                             · Configured boundaries {lowerLimit.toFixed(1)}–
                             {upperLimit.toFixed(1)}°C
                           </p>
@@ -793,7 +899,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                             <Clock3 className="w-3.5 h-3.5" />
                             <span>
                               {isAnimatingReplay
-                                ? `Replaying (${visibleReadings.length}/${readings.length})`
+                                ? `Replaying (${visibleReadings.length}/${safeReadings.length})`
                                 : riskAssessment?.is_stale
                                   ? `Freshness: ${riskAssessment.reading_age_minutes !== null ? `Stale (${riskAssessment.reading_age_minutes.toFixed(1)}m old)` : 'No data'}`
                                   : `Freshness: Current (${riskAssessment?.reading_age_minutes?.toFixed(1) ?? '0.0'}m)`}
@@ -825,7 +931,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                         </div>
                       </div>
 
-                      {readings.length === 0 ? (
+                      {safeReadings.length === 0 ? (
                         <div className="my-6 rounded-xl border-2 border-dashed border-[#C5DAFA] bg-[#F4F8FF] p-10 text-center space-y-2">
                           <p className="font-display text-sm font-bold text-[#16263D]">
                             No SIMULATED readings available for {shipment.shipment_id}
@@ -968,7 +1074,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                                 MIN {lowerLimit.toFixed(1)}°C
                               </text>
 
-                              {readings.map((r, i) => {
+                              {safeReadings.map((r, i) => {
                                 const x = xForIndex(i);
                                 const isHovered = activeHoverIdx === i;
                                 return (
@@ -1168,18 +1274,12 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                         <div className="rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] px-4 py-3 flex items-center justify-between">
                           <div>
                             <div className="text-xs text-[#1D4ED8]">
-                              Temperature Trend
+                              Authoritative Temperature Trend
                             </div>
                             <div className="font-display font-bold text-[#16263D] mt-0.5 capitalize">
-                              {riskAssessment?.temperature_trend.direction.replace(
-                                /_/g,
-                                ' '
-                              ) ?? 'Pending'}
-                              {riskAssessment?.temperature_trend.rate_c_per_hour !==
-                                null &&
-                              riskAssessment?.temperature_trend.rate_c_per_hour !==
-                                undefined
-                                ? ` (${riskAssessment.temperature_trend.rate_c_per_hour >= 0 ? '+' : ''}${riskAssessment.temperature_trend.rate_c_per_hour.toFixed(1)}°C/hr)`
+                              {trendLabel}
+                              {hasValidTrendRate
+                                ? ` (${trendRateDisplay})`
                                 : ''}
                             </div>
                           </div>
@@ -1206,7 +1306,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                               Logged Excursions
                             </div>
                             <div className="font-mono tabular-nums font-bold text-[#16263D] mt-0.5">
-                              {riskAssessment?.excursions_detected.length ?? 0}
+                              {safeExcursions.length}
                             </div>
                           </div>
                           <ShieldCheck className="w-5 h-5 text-[#0D9488]" />
@@ -1227,11 +1327,11 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                           </p>
                         </div>
                         <span className="font-mono text-xs font-bold px-3 py-1 rounded-full bg-[#EDF4FF] border border-[#D5E3F5] text-[#16263D]">
-                          {readings.length} reading(s)
+                          {safeReadings.length} reading(s)
                         </span>
                       </div>
 
-                      {readings.length === 0 ? (
+                      {safeReadings.length === 0 ? (
                         <div className="py-8 text-center text-xs text-[#5A718E]">
                           No historical SIMULATED readings recorded yet.
                         </div>
@@ -1250,7 +1350,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-[#EDF4FF]">
-                              {[...readings].reverse().map((r) => {
+                              {[...safeReadings].reverse().map((r) => {
                                 const isBelow = r.temp_c < lowerLimit - 1e-9;
                                 const isAbove = r.temp_c > upperLimit + 1e-9;
                                 const isAt =
@@ -1337,14 +1437,13 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                           </span>
                         </div>
 
-                        {riskAssessment.excursions_detected.length > 0 && (
+                        {safeExcursions.length > 0 && (
                           <div className="rounded-xl bg-[#FFF1F2] border border-[#FECDD3] p-4 space-y-2">
                             <div className="text-xs font-bold uppercase tracking-wide text-[#9F1239]">
-                              Detected Temperature Excursions (
-                              {riskAssessment.excursions_detected.length})
+                              Detected Temperature Excursions ({safeExcursions.length})
                             </div>
                             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                              {riskAssessment.excursions_detected.map((exc) => (
+                              {safeExcursions.map((exc) => (
                                 <div
                                   key={exc.reading_id}
                                   className="rounded-lg bg-white border border-[#FECDD3] px-3 py-2 text-xs"
@@ -1370,7 +1469,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                               <span>What the System Knows (Evidence &amp; Explanation)</span>
                             </div>
                             <ul className="space-y-2 text-xs sm:text-sm text-[#16263D]">
-                              {riskAssessment.available_evidence.map((item, idx) => (
+                              {safeAvailableEvidence.map((item, idx) => (
                                 <li key={idx} className="flex items-start gap-2">
                                   <span className="w-1.5 h-1.5 rounded-full bg-[#0D9488] mt-2 shrink-0" />
                                   <span>{item}</span>
@@ -1385,26 +1484,106 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                               <span>Missing Information &amp; Limitations</span>
                             </div>
                             <ul className="space-y-2 text-xs sm:text-sm text-[#16263D]">
-                              {riskAssessment.missing_information.map((item, idx) => (
-                                <li key={`miss-${idx}`} className="flex items-start gap-2">
-                                  <span className="w-1.5 h-1.5 rounded-full bg-[#D97706] mt-2 shrink-0" />
-                                  <span>{item}</span>
-                                </li>
-                              ))}
-                              {riskAssessment.limitations.map((item, idx) => (
-                                <li
-                                  key={`lim-${idx}`}
-                                  className="flex items-start gap-2 text-[#5A718E]"
-                                >
-                                  <span className="w-1.5 h-1.5 rounded-full bg-[#68788C] mt-2 shrink-0" />
-                                  <span>{item}</span>
-                                </li>
-                              ))}
+                              {dedupeNotes(safeRiskMissingInfo).map(
+                                (item, idx) => (
+                                  <li key={`miss-${idx}`} className="flex items-start gap-2">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-[#D97706] mt-2 shrink-0" />
+                                    <span>{item}</span>
+                                  </li>
+                                )
+                              )}
+                              {(() => {
+                                const missSet = new Set(
+                                  safeRiskMissingInfo.map((s) =>
+                                    s.trim().toLowerCase().replace(/\s+/g, ' ')
+                                  )
+                                );
+                                return dedupeNotes(safeRiskLimitations)
+                                  .filter(
+                                    (s) =>
+                                      !missSet.has(
+                                        s.trim().toLowerCase().replace(/\s+/g, ' ')
+                                      )
+                                  )
+                                  .map((item, idx) => (
+                                    <li
+                                      key={`lim-${idx}`}
+                                      className="flex items-start gap-2 text-[#5A718E]"
+                                    >
+                                      <span className="w-1.5 h-1.5 rounded-full bg-[#68788C] mt-2 shrink-0" />
+                                      <span>{item}</span>
+                                    </li>
+                                  ));
+                              })()}
                             </ul>
                           </div>
                         </div>
                       </div>
                     )}
+
+                    {/* Physical Hardware Sensor Status (Strictly Separated from SIMULATED data) */}
+                    <div className="bg-white rounded-2xl border border-[#D5E3F5] p-5 sm:p-6 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#EDF4FF]">
+                        <div>
+                          <h3 className="font-display text-base sm:text-lg font-bold text-[#16263D]">
+                            Physical Hardware Sensor Channel (HARDWARE)
+                          </h3>
+                          <p className="text-xs text-[#5A718E]">
+                            Real physical probe telemetry kept strictly separate from
+                            simulated scenario replays and never merged into scenario trends.
+                          </p>
+                        </div>
+                        <span
+                          className={`font-mono text-xs font-bold px-3 py-1 rounded-full border uppercase ${
+                            hardwareStatus?.status_label === 'CONNECTED'
+                              ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#0F766E]'
+                              : hardwareStatus?.status_label === 'STALE'
+                                ? 'bg-[#FFFBEB] border-[#FCD34D] text-[#92400E]'
+                                : 'bg-[#F1F5F9] border-[#CBD5E1] text-[#475569]'
+                          }`}
+                        >
+                          Hardware: {hardwareStatus?.status_label ?? 'DISCONNECTED'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                        <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-3">
+                          <div className="text-[#5A718E]">Latest Hardware Reading</div>
+                          <div className="font-mono font-bold text-sm text-[#16263D] mt-0.5">
+                            {hardwareStatus?.latest_temp_c !== null &&
+                            hardwareStatus?.latest_temp_c !== undefined
+                              ? `${hardwareStatus.latest_temp_c.toFixed(1)}°C`
+                              : safeHardwareReadings.length > 0
+                                ? `${safeHardwareReadings[0].temp_c.toFixed(1)}°C`
+                                : 'No hardware data'}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-3">
+                          <div className="text-[#5A718E]">Last Seen (IST)</div>
+                          <div className="font-mono font-bold text-sm text-[#16263D] mt-0.5">
+                            {hardwareStatus?.last_reading_at
+                              ? formatISTDateTime(hardwareStatus.last_reading_at)
+                              : 'Never'}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-3">
+                          <div className="text-[#5A718E]">Sensor ID &amp; Freshness</div>
+                          <div className="font-mono font-bold text-sm text-[#16263D] mt-0.5">
+                            {hardwareStatus?.sensor_id ?? 'None'}{' '}
+                            {hardwareStatus?.freshness_minutes !== null &&
+                            hardwareStatus?.freshness_minutes !== undefined
+                              ? `(${hardwareStatus.freshness_minutes.toFixed(0)}m ago)`
+                              : ''}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-3">
+                          <div className="text-[#5A718E]">Persisted Hardware Points</div>
+                          <div className="font-mono font-bold text-sm text-[#16263D] mt-0.5">
+                            {safeHardwareReadings.length} reading(s)
+                          </div>
+                        </div>
+                      </div>
+                    </div>
                   </motion.div>
                 )}
 
@@ -1424,7 +1603,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                       <div>
                         <h3 className="font-display text-xl font-bold text-[#1E1B4B]">
                           Frostwatch AI Insights (
-                          {agentAnalysis?.provider ?? 'Strands Agents + Groq API'})
+                          {activeAgentAnalysis?.provider ?? 'Strands Agents + Groq API'})
                         </h3>
                         <p className="text-sm text-[#4338CA] mt-0.5">
                           Distinct AI interpretation layer · Deterministic risk findings
@@ -1448,8 +1627,8 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                             {isAgentConfigured
                               ? 'Strands Agent Active'
                               : isAgentError
-                                ? `AI Error (${agentAnalysis?.analysis_status ?? 'error'})`
-                                : agentAnalysis
+                                ? `AI Error (${activeAgentAnalysis?.analysis_status ?? 'error'})`
+                                : activeAgentAnalysis
                                   ? 'AI Analysis Not Configured'
                                   : 'On-Demand AI Ready'}
                           </span>
@@ -1470,6 +1649,31 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                       </div>
                     </div>
 
+                    {(riskAssessment?.is_stale ||
+                      activeAgentAnalysis?.analysis_status === 'insufficient_data' ||
+                      !hasValidTrendRate) && (
+                      <div
+                        role="status"
+                        className="rounded-xl border border-[#F59E0B] bg-[#FFFBEB] px-4 py-3 flex items-start gap-2.5 text-xs text-[#92400E]"
+                      >
+                        <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
+                        <div>
+                          <span className="font-bold">
+                            {riskAssessment?.is_stale
+                              ? 'Stale Telemetry Notice: '
+                              : 'Insufficient Trend Data Notice: '}
+                          </span>
+                          <span>
+                            {riskAssessment?.is_stale
+                              ? `Latest simulated reading is ${
+                                  riskAssessment.reading_age_minutes?.toFixed(1) ?? 'N/A'
+                                } minutes old (historical). Start or advance a fresh replay before relying on this analysis as current.`
+                              : 'At least 2 active-replay readings spanning >= 2 minutes are required before an authoritative cooling/warming rate can be established.'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                       <div
                         className={`lg:col-span-5 rounded-xl border p-5 space-y-3 ${
@@ -1484,14 +1688,14 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                           }`}
                         >
                           {isAgentConfigured
-                            ? `AI Findings (${agentAnalysis?.provider ?? 'Strands Agents'})`
+                            ? `AI Findings (${activeAgentAnalysis?.provider ?? 'Strands Agents + Groq API'})`
                             : isAgentError
                               ? `AI Analysis Error${
-                                  agentAnalysis?.analysis_status
-                                    ? ` — ${agentAnalysis.analysis_status}`
+                                  activeAgentAnalysis?.analysis_status
+                                    ? ` — ${activeAgentAnalysis.analysis_status}`
                                     : ''
                                 }`
-                              : agentAnalysis
+                              : activeAgentAnalysis
                                 ? 'AI Analysis Status — Not Configured'
                                 : 'AI Analysis — On-Demand Trigger'}
                         </h4>
@@ -1500,27 +1704,27 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                             isAgentError ? 'text-[#881337]' : 'text-[#16263D]'
                           }`}
                         >
-                          {isAgentConfigured && agentAnalysis?.findings.length
-                            ? agentAnalysis.findings.join(' ')
-                            : agentAnalysis?.message ??
-                              'Click Run AI Analysis to invoke Strands Agents + Groq API on the deterministic monitoring evidence.'}
+                          {isAgentConfigured && safeAgentFindings.length > 0
+                            ? safeAgentFindings.join(' ')
+                            : activeAgentAnalysis?.message ??
+                              'Click Run AI Analysis to invoke Strands Agents + Groq API on the current active replay evidence.'}
                         </p>
-                        {isAgentConfigured && agentAnalysis?.ai_interpretation && (
+                        {isAgentConfigured && activeAgentAnalysis?.ai_interpretation && (
                           <p className="text-xs text-[#4C627D] leading-relaxed pt-2 border-t border-[#EEF2FF]">
-                            {agentAnalysis.ai_interpretation}
+                            {activeAgentAnalysis.ai_interpretation}
                           </p>
                         )}
-                        {isAgentConfigured && agentAnalysis?.model_id && (
+                        {isAgentConfigured && activeAgentAnalysis?.model_id && (
                           <p className="text-[11px] font-mono text-[#5A718E]">
-                            Model: {agentAnalysis.model_id}
+                            Model: {activeAgentAnalysis.model_id} · Replay:{' '}
+                            {activeAgentAnalysis.replay_id ?? shipment.active_replay_id}
                           </p>
                         )}
                         {!isAgentConfigured &&
                           !isAgentError &&
-                          agentAnalysis?.required_setup_steps &&
-                          agentAnalysis.required_setup_steps.length > 0 && (
+                          safeAgentSetupSteps.length > 0 && (
                             <ul className="space-y-1.5 pt-2 border-t border-[#EEF2FF] text-xs text-[#4C627D]">
-                              {agentAnalysis.required_setup_steps.map((step, i) => (
+                              {safeAgentSetupSteps.map((step, i) => (
                                 <li key={i} className="flex items-start gap-2">
                                   <span className="text-[#4F46E5] font-bold">•</span>
                                   <span>{step}</span>
@@ -1528,36 +1732,40 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                               ))}
                             </ul>
                           )}
-                        {agentAnalysis?.evaluated_at && (
+                        {activeAgentAnalysis?.evaluated_at && (
                           <p className="text-[11px] font-mono text-[#5A718E]">
-                            Status: {agentAnalysis.status} · Checked{' '}
-                            {formatISTDateTime(agentAnalysis.evaluated_at)}
+                            Status: {activeAgentAnalysis.status} · Checked{' '}
+                            {formatISTDateTime(activeAgentAnalysis.evaluated_at)}
                           </p>
                         )}
                       </div>
 
                       <div className="lg:col-span-7 bg-white rounded-xl border border-[#DDD6FE] p-5 space-y-4">
                         <div>
-                          <h4 className="text-xs font-bold uppercase tracking-wider text-[#4F46E5]">
-                            Deterministic Evidence Considered (Separate from AI)
-                          </h4>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h4 className="text-xs font-bold uppercase tracking-wider text-[#4F46E5]">
+                              Deterministic Evidence Considered (Separate from AI)
+                            </h4>
+                            <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-[#EEF2FF] text-[#4338CA] border border-[#C7D2FE]">
+                              SIMULATED · {shipment.active_replay_id}
+                            </span>
+                          </div>
                           <p className="text-sm text-[#16263D] leading-relaxed mt-2">
-                            {isAgentConfigured && agentAnalysis?.temperature_trend_explanation
-                              ? agentAnalysis.temperature_trend_explanation
+                            {isAgentConfigured &&
+                            activeAgentAnalysis?.temperature_trend_explanation
+                              ? activeAgentAnalysis.temperature_trend_explanation
                               : riskAssessment
-                                ? `Deterministic Python evaluation classifies ${shipment.shipment_id} (SIMULATED) as "${riskAssessment.risk_state}" from ${riskAssessment.reading_count} persisted reading(s).`
+                                ? `Deterministic Python evaluation classifies ${shipment.shipment_id} (SIMULATED, replay ${shipment.active_replay_id}) as "${riskAssessment.risk_state}" from ${riskAssessment.reading_count} persisted reading(s).`
                                 : 'Awaiting deterministic risk assessment.'}
                           </p>
-                          {isAgentConfigured && agentAnalysis?.delay_analysis && (
+                          {isAgentConfigured && activeAgentAnalysis?.delay_analysis && (
                             <p className="text-xs text-[#4C627D] leading-relaxed mt-2">
-                              {agentAnalysis.delay_analysis}
+                              {activeAgentAnalysis.delay_analysis}
                             </p>
                           )}
-                          {isAgentConfigured &&
-                            agentAnalysis?.evidence_retrieved &&
-                            agentAnalysis.evidence_retrieved.length > 0 && (
+                          {isAgentConfigured && safeAgentEvidence.length > 0 && (
                               <ul className="mt-2 space-y-1 text-xs text-[#4C627D]">
-                                {agentAnalysis.evidence_retrieved.map((fact, idx) => (
+                                {safeAgentEvidence.map((fact, idx) => (
                                   <li key={idx}>• {fact}</li>
                                 ))}
                               </ul>
@@ -1566,22 +1774,13 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[#EEF2FF]">
                           <div className="rounded-lg bg-[#F4F8FF] border border-[#D5E3F5] p-3">
                             <div className="text-[11px] font-medium text-[#5A718E]">
-                              Linear Cooling Rate
+                              Authoritative Linear Rate
                             </div>
                             <div className="font-mono text-sm font-bold text-[#16263D] mt-0.5">
-                              {riskAssessment?.temperature_trend.rate_c_per_hour !==
-                                null &&
-                              riskAssessment?.temperature_trend.rate_c_per_hour !==
-                                undefined
-                                ? `${riskAssessment.temperature_trend.rate_c_per_hour >= 0 ? '+' : ''}${riskAssessment.temperature_trend.rate_c_per_hour.toFixed(2)}°C / hr`
-                                : 'Insufficient data'}
+                              {trendRateDisplay}
                             </div>
-                            <p className="text-[11px] text-[#5A718E] mt-1 leading-snug">
-                              Direction:{' '}
-                              {riskAssessment?.temperature_trend.direction.replace(
-                                /_/g,
-                                ' '
-                              ) ?? '—'}
+                            <p className="text-[11px] text-[#5A718E] mt-1 leading-snug capitalize">
+                              Direction: {trendLabel}
                             </p>
                           </div>
 
@@ -1625,12 +1824,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                           <span>Uncertainties &amp; Missing Information</span>
                         </div>
                         <ul className="space-y-2 text-sm text-[#16263D]">
-                          {(isAgentConfigured &&
-                          agentAnalysis?.missing_information &&
-                          agentAnalysis.missing_information.length > 0
-                            ? agentAnalysis.missing_information
-                            : (riskAssessment?.missing_information ?? [])
-                          ).map((item, idx) => (
+                          {dedupedAiMissingInfo.map((item, idx) => (
                             <li key={idx} className="flex items-start gap-2.5">
                               <span className="w-1.5 h-1.5 rounded-full bg-[#4F46E5] mt-2 shrink-0" />
                               <span>{item}</span>
@@ -1645,16 +1839,15 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                             <ClipboardCheck className="w-4 h-4" />
                             <span>Recommended Next Steps</span>
                           </div>
-                          {isAgentConfigured &&
-                          agentAnalysis?.recommended_options.length ? (
+                          {isAgentConfigured && safeAgentOptions.length > 0 ? (
                             <ul className="space-y-1.5 text-sm text-[#16263D]">
-                              {agentAnalysis.recommended_options.map((opt, idx) => (
+                              {safeAgentOptions.map((opt, idx) => (
                                 <li key={idx}>• {opt}</li>
                               ))}
                             </ul>
                           ) : (
                             <p className="text-sm text-[#16263D] leading-relaxed">
-                              {agentAnalysis
+                              {activeAgentAnalysis
                                 ? 'AI-ranked recommendations are currently unavailable. Proceed to Response Plans to review backend operational options with human verification.'
                                 : 'Click Run AI Analysis above to generate Groq operational recommendations, or proceed to Response Plans to review backend options with human verification.'}
                             </p>
@@ -1678,7 +1871,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                           <span>Non-Medical Advisory Boundary</span>
                         </div>
                         <p className="text-xs sm:text-sm text-[#78350F] mt-1.5 leading-relaxed">
-                          {agentAnalysis?.safety_notice ??
+                          {activeAgentAnalysis?.safety_notice ??
                             'Decision-support only. It never determines vaccine viability or authorizes dose administration or discard.'}
                         </p>
                       </div>
@@ -1687,11 +1880,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                           Guardrails &amp; Limitations
                         </div>
                         <ul className="space-y-1 text-xs text-[#78350F]">
-                          {(
-                            agentAnalysis?.uncertainty_and_limitations ??
-                            riskAssessment?.limitations ??
-                            []
-                          ).map((req, idx) => (
+                          {dedupedAiLimitations.map((req, idx) => (
                             <li key={idx} className="flex items-start gap-2">
                               <span className="mt-1">•</span>
                               <span>{req}</span>
@@ -1716,7 +1905,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                     className="space-y-6"
                   >
                     <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-stretch">
-                      {responseOptions.map((opt) => {
+                      {safeResponseOptions.map((opt) => {
                         const isSelected = effectiveOptionCode === opt.option_code;
                         const theme = getOptionVisualTheme(opt.option_code);
                         const Icon =
@@ -1794,7 +1983,10 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                                   <span>Required Resources</span>
                                 </div>
                                 <ul className="space-y-1 text-xs text-[#4C627D]">
-                                  {opt.required_resources.map((r, i) => (
+                                  {(Array.isArray(opt.required_resources)
+                                    ? opt.required_resources
+                                    : []
+                                  ).map((r, i) => (
                                     <li key={i} className="flex gap-2">
                                       <span>•</span>
                                       <span>{r}</span>
@@ -1809,7 +2001,10 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                                   <span>Operational Assumptions</span>
                                 </div>
                                 <ul className="space-y-1 text-xs text-[#4C627D]">
-                                  {opt.operational_assumptions.map((a, i) => (
+                                  {(Array.isArray(opt.operational_assumptions)
+                                    ? opt.operational_assumptions
+                                    : []
+                                  ).map((a, i) => (
                                     <li key={i} className="flex gap-2">
                                       <span>•</span>
                                       <span>{a}</span>
@@ -1824,7 +2019,10 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                                   <span>Potential Risks</span>
                                 </div>
                                 <ul className="space-y-1 text-xs text-[#881337]">
-                                  {opt.potential_risks.map((risk, i) => (
+                                  {(Array.isArray(opt.potential_risks)
+                                    ? opt.potential_risks
+                                    : []
+                                  ).map((risk, i) => (
                                     <li key={i} className="flex gap-2">
                                       <span>•</span>
                                       <span>{risk}</span>
@@ -2027,7 +2225,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                                   }
                                   className="w-full rounded-xl border border-[#D5E3F5] bg-[#F4F8FF] px-3 py-2 text-sm text-[#16263D] focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
                                 >
-                                  {responseOptions.map((opt) => (
+                                  {safeResponseOptions.map((opt) => (
                                     <option
                                       key={opt.option_code}
                                       value={opt.option_code}
@@ -2132,16 +2330,16 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                             Persisted Decision History
                           </h3>
                           <p className="text-xs sm:text-sm text-[#5A718E]">
-                            Audit log persisted in backend SQLite database across
-                            refreshes &amp; replays
+                            Audit log persisted in backend database (DynamoDB / SQLite)
+                            across refreshes &amp; replays
                           </p>
                         </div>
                         <span className="font-mono text-xs font-bold px-3 py-1 rounded-full bg-[#EDF4FF] border border-[#D5E3F5] text-[#2563EB]">
-                          {decisions.length} record(s)
+                          {safeDecisions.length} record(s)
                         </span>
                       </div>
 
-                      {decisions.length === 0 ? (
+                      {safeDecisions.length === 0 ? (
                         <div className="py-10 text-center flex flex-col items-center">
                           <div className="w-11 h-11 rounded-2xl bg-[#EFF6FF] border border-[#BFDBFE] flex items-center justify-center text-[#2563EB] mb-3">
                             <FileClock className="w-5 h-5" />
@@ -2169,7 +2367,7 @@ export const OperationalDashboard: React.FC<OperationalDashboardProps> = ({
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-[#EDF4FF] text-sm">
-                              {decisions.map((d) => {
+                              {safeDecisions.map((d) => {
                                 const riskSnap =
                                   typeof d.risk_snapshot?.risk_state === 'string'
                                     ? d.risk_snapshot.risk_state

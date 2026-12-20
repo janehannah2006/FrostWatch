@@ -10,6 +10,7 @@ interface DecisionHistoryPanelProps {
 export const DecisionHistoryPanel: React.FC<DecisionHistoryPanelProps> = ({
   decisions,
 }) => {
+  const safeDecisions = Array.isArray(decisions) ? decisions : [];
   return (
     <section
       aria-labelledby="decision-history-heading"
@@ -29,12 +30,12 @@ export const DecisionHistoryPanel: React.FC<DecisionHistoryPanelProps> = ({
           </h3>
         </div>
         <span className="rounded-full border border-[#B9D1F5] bg-white px-3 py-1 text-xs font-bold text-[#26364A]">
-          {decisions.length} record(s)
+          {safeDecisions.length} record(s)
         </span>
       </div>
 
       <div className="p-6">
-        {decisions.length === 0 ? (
+        {safeDecisions.length === 0 ? (
           <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[#C5DAFA] bg-[#EAF2FF]/45 px-6 py-10 text-center">
             <FileText className="h-8 w-8 text-[#7CA6E8]" />
             <p className="mt-2 text-sm font-semibold text-[#26364A]">
@@ -60,7 +61,7 @@ export const DecisionHistoryPanel: React.FC<DecisionHistoryPanelProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#EDF2FA] bg-white text-xs">
-                  {decisions.map((decision) => {
+                  {safeDecisions.map((decision) => {
                     const riskState =
                       typeof decision.risk_snapshot?.risk_state === 'string'
                         ? decision.risk_snapshot.risk_state
@@ -107,7 +108,7 @@ export const DecisionHistoryPanel: React.FC<DecisionHistoryPanelProps> = ({
 
             {/* Mobile stacked cards */}
             <div className="space-y-3 md:hidden">
-              {decisions.map((decision) => {
+              {safeDecisions.map((decision) => {
                 const riskState =
                   typeof decision.risk_snapshot?.risk_state === 'string'
                     ? decision.risk_snapshot.risk_state

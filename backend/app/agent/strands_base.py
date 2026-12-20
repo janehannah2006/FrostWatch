@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timezone
+import json
 import re
 from typing import Any, Callable, List
 
@@ -273,38 +274,63 @@ class StrandsColdChainAgentBase(ColdChainAgentInterface):
                 f"Amazon Bedrock service error ({code})."
             )
 
+        if isinstance(exc, json.JSONDecodeError):
+            return AgentOutputValidationError(
+                "Model returned invalid JSON for structured output."
+            )
+
         # OpenAI / Groq OpenAI-compatible SDK errors mapped lazily without exposing secrets
         if type(exc).__module__.startswith("openai"):
             cls_name = exc.__class__.__name__
             status_code = getattr(exc, "status_code", None)
-            if cls_name in {"AuthenticationError", "PermissionDeniedError"} or status_code in (
-                401,
-                403,
+            body = getattr(exc, "body", None)
+            body_code = str(body.get("code") or "").lower() if isinstance(body, dict) else ""
+            body_type = str(body.get("type") or "").lower() if isinstance(body, dict) else ""
+
+            if cls_name == "APIResponseValidationError":
+                return AgentOutputValidationError(
+                    "Groq SDK response validation failed while parsing provider payload."
+                )
+            if (
+                cls_name in {"AuthenticationError", "PermissionDeniedError"}
+                or status_code in (401, 403)
+                or body_type in {"authentication_error", "permission_error"}
+                or body_code in {"invalid_api_key", "permission_denied"}
             ):
                 return AgentPermissionError(
-                    f"Groq API authentication or permission denied ({status_code or cls_name}). "
+                    f"Groq API authentication or permission denied ({status_code or body_code or cls_name}). "
                     "Verify GROQ_API_KEY and model access."
                 )
-            if cls_name == "RateLimitError" or status_code == 429:
+            if (
+                cls_name == "RateLimitError"
+                or status_code == 429
+                or body_code == "rate_limit_exceeded"
+            ):
                 return AgentServiceUnavailableError(
                     "Groq API rate limit or quota exceeded (429). "
-                    "Repeated retries are disabled; wait briefly before retrying."
+                    "Wait briefly before retrying analysis."
                 )
             if cls_name == "APITimeoutError" or status_code in (408, 504):
                 return AgentServiceUnavailableError(
-                    "Groq API request timed out. Automatic retries are disabled."
+                    "Groq API request timed out. Please retry when connectivity stabilizes."
                 )
-            if cls_name in {"NotFoundError", "BadRequestError", "UnprocessableEntityError"} or status_code in (
-                400,
-                404,
-                422,
+            if cls_name == "APIConnectionError":
+                return AgentServiceUnavailableError(
+                    "Network error while contacting Groq API (APIConnectionError)."
+                )
+            if (
+                cls_name in {"NotFoundError", "BadRequestError", "UnprocessableEntityError"}
+                or status_code in (400, 404, 422)
+                or body_type == "invalid_request_error"
+                or body_code in {"tool_use_failed", "json_validate_failed", "model_not_found", "model_decommissioned"}
             ):
+                detail_tag = body_code or status_code or cls_name
                 return AgentConfigurationError(
-                    f"Groq API rejected the model request ({status_code or cls_name}). "
-                    "Verify GROQ_MODEL_ID and model tool/structured-output support."
+                    f"Groq API rejected the model request ({detail_tag}). "
+                    "Verify GROQ_MODEL_ID and model structured-output support."
                 )
             return AgentServiceUnavailableError(
-                f"Groq API service error ({status_code or cls_name})."
+                f"Groq API service error ({status_code or body_code or cls_name})."
             )
 
         if isinstance(exc, StructuredOutputException):
@@ -472,11 +498,24 @@ class StrandsColdChainAgentBase(ColdChainAgentInterface):
         except AgentAnalysisError:
             raise
         except Exception as exc:
+            root_exc = (
+                exc.original_exception
+                if isinstance(exc, EventLoopException)
+                and isinstance(exc.original_exception, Exception)
+                else exc
+            )
+            status_code = getattr(root_exc, "status_code", None)
+            body = getattr(root_exc, "body", None)
+            body_code = body.get("code") if isinstance(body, dict) else None
+            body_type = body.get("type") if isinstance(body, dict) else None
             logger.warning(
-                "Strands invocation failed provider=%s shipment=%s: %s",
+                "Strands invocation failed provider=%s shipment=%s error=%s status_code=%s code=%s type=%s",
                 self.provider_name,
                 context.shipment.shipment_id,
-                exc.__class__.__name__,
+                root_exc.__class__.__name__,
+                status_code,
+                body_code,
+                body_type,
             )
             raise self._translate_runtime_exception(exc) from exc
 

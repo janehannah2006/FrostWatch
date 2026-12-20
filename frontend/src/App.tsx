@@ -17,6 +17,8 @@ export default function App() {
     shipment,
     latestReading,
     readings,
+    hardwareStatus,
+    hardwareReadings,
     riskAssessment,
     responseOptions,
     agentAnalysis,
@@ -96,6 +98,8 @@ export default function App() {
             shipment={shipment}
             latestReading={latestReading}
             readings={readings}
+            hardwareStatus={hardwareStatus}
+            hardwareReadings={hardwareReadings}
             riskAssessment={riskAssessment}
             responseOptions={responseOptions}
             agentAnalysis={agentAnalysis}

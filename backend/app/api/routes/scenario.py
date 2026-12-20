@@ -32,6 +32,9 @@ def start_fog_scenario(
             max_temp_c=payload.max_temp_c if payload else None,
             preset=payload.preset if payload else "fog_delay",
             shipment_id=payload.shipment_id if payload else None,
+            ambient_temp_c=payload.ambient_temp_c if payload else None,
+            delay_minutes=payload.delay_minutes if payload else None,
+            vary_ambient=payload.vary_ambient if payload else False,
         )
     except ValueError as exc:
         raise HTTPException(

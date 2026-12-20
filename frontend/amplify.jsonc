@@ -1,0 +1,10 @@
+{
+  // AWS Amplify Gen 3 deployment configuration for FrostWatch React + Vite SPA
+  "name": "frostwatch",
+  "deploy": {
+    "install": "npm ci",
+    "build": "npm run build",
+    "output_directory": "dist"
+  },
+  "spa_fallback": "/index.html"
+}

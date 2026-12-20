@@ -55,6 +55,9 @@ class ShipmentService:
         max_temp_c: float | None = None,
         preset: str = "fog_delay",
         shipment_id: str | None = None,
+        ambient_temp_c: float | None = None,
+        delay_minutes: int | None = None,
+        vary_ambient: bool = False,
     ) -> GeneratedScenario:
         """Generate a new deterministic scenario replay and persist shipment + readings."""
         scenario = self.simulator.generate_replay(
@@ -62,6 +65,9 @@ class ShipmentService:
             max_temp_c=max_temp_c,
             preset=preset,
             shipment_id=shipment_id,
+            ambient_temp_c=ambient_temp_c,
+            delay_minutes=delay_minutes,
+            vary_ambient=vary_ambient,
         )
         persisted_shipment = self.shipment_repo.upsert_shipment(scenario.shipment)
         saved_count = self.reading_repo.save_readings(scenario.readings)
@@ -397,8 +403,9 @@ class ShipmentService:
         worker_question: str | None = None,
     ) -> AgentAnalysisContext:
         shipment = self.get_shipment_or_raise(shipment_id)
-        readings = self.reading_repo.get_readings(
+        readings = self.reading_repo.get_readings_by_source(
             shipment_id=shipment_id,
+            source_mode="SIMULATED",
             replay_id=shipment.active_replay_id,
             ascending=True,
         )

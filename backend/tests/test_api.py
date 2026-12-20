@@ -408,3 +408,64 @@ def test_patch_boundaries_get_analyses_and_404_422_validation(client: TestClient
         },
     )
     assert bad_approve.status_code == 422
+
+
+def test_new_replay_filters_old_readings_and_isolates_hardware(client: TestClient):
+    # Start replay #1 with custom bounds, ambient, and fog delay
+    r1 = client.post(
+        "/api/v1/scenario/start",
+        json={
+            "preset": "fog_delay",
+            "min_temp_c": 2.0,
+            "max_temp_c": 8.0,
+            "ambient_temp_c": -4.0,
+            "delay_minutes": 65,
+            "vary_ambient": True,
+        },
+    )
+    assert r1.status_code == 201
+    replay_1 = r1.json()["replay_id"]
+
+    # Inject a physical HARDWARE reading alongside FW-001
+    hw_res = client.post(
+        "/api/v1/shipments/FW-001/readings/hardware",
+        json={
+            "sensor_id": "DS18B20-PROBE-01",
+            "temp_c": 4.4,
+            "ambient_c": 22.0,
+        },
+    )
+    assert hw_res.status_code == 201
+
+    # Add an extra extreme step to replay #1
+    sim_extra = client.post(
+        "/api/v1/shipments/FW-001/readings/simulated",
+        json={"temp_c": 1.2, "ambient_c": -5.5},
+    )
+    assert sim_extra.status_code == 201
+
+    # Start replay #2 -> must create a new replay_id and exclude replay #1 & HARDWARE readings
+    r2 = client.post(
+        "/api/v1/scenario/start",
+        json={"preset": "fog_delay", "ambient_temp_c": -3.0, "delay_minutes": 50},
+    )
+    assert r2.status_code == 201
+    replay_2 = r2.json()["replay_id"]
+    assert replay_2 != replay_1
+
+    sim_readings = client.get("/api/v1/shipments/FW-001/readings?source=SIMULATED").json()
+    assert sim_readings["count"] == 9
+    assert all(item["replay_id"] == replay_2 for item in sim_readings["readings"])
+    assert all(
+        item["reading_source"].startswith("SIMULATED") for item in sim_readings["readings"]
+    )
+    assert all(item["temp_c"] != 1.2 for item in sim_readings["readings"])
+
+    hw_readings = client.get("/api/v1/shipments/FW-001/readings?source=HARDWARE").json()
+    assert hw_readings["count"] == 1
+    assert hw_readings["readings"][0]["reading_source"] == "HARDWARE"
+    assert hw_readings["readings"][0]["temp_c"] == 4.4
+
+    risk_sim = client.get("/api/v1/shipments/FW-001/risk?source=SIMULATED").json()
+    assert risk_sim["assessment"]["replay_id"] == replay_2
+    assert risk_sim["assessment"]["reading_count"] == 9

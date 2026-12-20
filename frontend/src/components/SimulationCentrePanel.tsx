@@ -29,8 +29,17 @@ interface SimulationCentrePanelProps {
   onStartLiveSimulation: (
     preset: Exclude<SimulationPreset, 'interactive'>,
     minTemp: number,
-    maxTemp: number
+    maxTemp: number,
+    options?: { ambientTemp?: number; delayMinutes?: number }
   ) => Promise<void>;
+  onRunFullScenario?: (options: {
+    preset: Exclude<SimulationPreset, 'interactive'>;
+    minTemp: number;
+    maxTemp: number;
+    ambientTemp?: number;
+    delayMinutes?: number;
+    varyAmbient?: boolean;
+  }) => Promise<unknown>;
   onPauseSimulation: () => void;
   onResumeSimulation: () => void;
   onResetSimulation: (minTemp?: number, maxTemp?: number) => Promise<void>;
@@ -97,6 +106,7 @@ export const SimulationCentrePanel: React.FC<SimulationCentrePanelProps> = ({
   simStepIndex,
   simSubmitting,
   onStartLiveSimulation,
+  onRunFullScenario,
   onPauseSimulation,
   onResumeSimulation,
   onResetSimulation,
@@ -104,15 +114,21 @@ export const SimulationCentrePanel: React.FC<SimulationCentrePanelProps> = ({
   onSaveBoundaries,
   onOpenMonitoring,
 }) => {
+  const safeReadings = Array.isArray(readings) ? readings : [];
+
   const [selectedPreset, setSelectedPreset] =
     useState<Exclude<SimulationPreset, 'interactive'>>(
       simPreset === 'interactive' ? 'fog_delay' : simPreset
     );
   const [minTempInput, setMinTempInput] = useState<string>(
-    shipment.min_temp.toFixed(1)
+    typeof shipment?.min_temp === 'number' ? shipment.min_temp.toFixed(1) : '2.0'
   );
   const [maxTempInput, setMaxTempInput] = useState<string>(
-    shipment.max_temp.toFixed(1)
+    typeof shipment?.max_temp === 'number' ? shipment.max_temp.toFixed(1) : '8.0'
+  );
+  const [ambientInput, setAmbientInput] = useState<string>('-3.0');
+  const [delayInput, setDelayInput] = useState<string>(
+    String(shipment?.delay_minutes ?? 55)
   );
   const [manualTemp, setManualTemp] = useState<string>('3.4');
   const [manualAmbient, setManualAmbient] = useState<string>('-3.0');
@@ -123,29 +139,78 @@ export const SimulationCentrePanel: React.FC<SimulationCentrePanelProps> = ({
   const lastManualSubmitAtRef = useRef<number>(0);
 
   useEffect(() => {
-    setMinTempInput(shipment.min_temp.toFixed(1));
-    setMaxTempInput(shipment.max_temp.toFixed(1));
-  }, [shipment.min_temp, shipment.max_temp]);
+    setMinTempInput(
+      typeof shipment?.min_temp === 'number' ? shipment.min_temp.toFixed(1) : '2.0'
+    );
+    setMaxTempInput(
+      typeof shipment?.max_temp === 'number' ? shipment.max_temp.toFixed(1) : '8.0'
+    );
+    setDelayInput(String(shipment?.delay_minutes ?? 55));
+  }, [shipment?.min_temp, shipment?.max_temp, shipment?.delay_minutes]);
 
   const parseBoundaries = (): { min: number; max: number } | null => {
     const min = Number.parseFloat(minTempInput);
     const max = Number.parseFloat(maxTempInput);
-    if (Number.isNaN(min) || Number.isNaN(max)) {
-      setFormError('Enter valid numeric minimum and maximum boundaries.');
+    if (!Number.isFinite(min) || min < -30 || min > 45) {
+      setFormError('Minimum threshold must be between -30.0°C and 45.0°C.');
+      return null;
+    }
+    if (!Number.isFinite(max) || max < -30 || max > 45) {
+      setFormError('Maximum threshold must be between -30.0°C and 45.0°C.');
       return null;
     }
     if (min >= max) {
-      setFormError('Configured minimum temperature must be strictly less than maximum.');
+      setFormError('Minimum temperature threshold must be strictly less than maximum threshold.');
       return null;
     }
     setFormError(null);
     return { min, max };
   };
 
-  const handleStart = async () => {
+  const parseScenarioConfig = (): {
+    min: number;
+    max: number;
+    ambient: number;
+    delay: number;
+  } | null => {
     const bounds = parseBoundaries();
-    if (!bounds) return;
-    await onStartLiveSimulation(selectedPreset, bounds.min, bounds.max);
+    if (!bounds) return null;
+    const ambient = Number.parseFloat(ambientInput);
+    const delay = Number.parseInt(delayInput, 10);
+    if (!Number.isFinite(ambient) || ambient < -40 || ambient > 55) {
+      setFormError('Starting ambient temperature must be between -40.0°C and 55.0°C.');
+      return null;
+    }
+    if (!Number.isFinite(delay) || delay < 0 || delay > 1440) {
+      setFormError('Fog delay duration must be between 0 and 1440 minutes.');
+      return null;
+    }
+    setFormError(null);
+    return { ...bounds, ambient, delay };
+  };
+
+  const handleStart = async () => {
+    const cfg = parseScenarioConfig();
+    if (!cfg) return;
+    await onStartLiveSimulation(selectedPreset, cfg.min, cfg.max, {
+      ambientTemp: cfg.ambient,
+      delayMinutes: cfg.delay,
+    });
+  };
+
+  const handleRunFullScenario = async () => {
+    if (!onRunFullScenario) return;
+    const cfg = parseScenarioConfig();
+    if (!cfg) return;
+    setFormSuccess(null);
+    await onRunFullScenario({
+      preset: selectedPreset,
+      minTemp: cfg.min,
+      maxTemp: cfg.max,
+      ambientTemp: cfg.ambient,
+      delayMinutes: cfg.delay,
+      varyAmbient: true,
+    });
   };
 
   const handleSaveBoundaries = async (e: React.FormEvent) => {
@@ -208,7 +273,7 @@ export const SimulationCentrePanel: React.FC<SimulationCentrePanelProps> = ({
       });
       if (result) {
         setFormSuccess(
-          `Saved simulated reading (${roundedTemp.toFixed(1)}°C payload, ${roundedAmbient.toFixed(1)}°C ambient) to SQLite.`
+          `Saved simulated reading (${roundedTemp.toFixed(1)}°C payload, ${roundedAmbient.toFixed(1)}°C ambient) to the active replay.`
         );
       } else {
         setFormError('Unable to persist simulated reading. Check backend connectivity or validation limits.');
@@ -228,7 +293,9 @@ export const SimulationCentrePanel: React.FC<SimulationCentrePanelProps> = ({
           ? 'bg-[#EFF6FF] border-[#2563EB] text-[#1D4ED8]'
           : 'bg-[#F4F8FF] border-[#D5E3F5] text-[#4C627D]';
 
-  const latestSimReading = readings.length > 0 ? readings[readings.length - 1] : null;
+  const firstSimReading = safeReadings.length > 0 ? safeReadings[0] : null;
+  const latestSimReading =
+    safeReadings.length > 0 ? safeReadings[safeReadings.length - 1] : null;
 
   return (
     <div className="space-y-6">
@@ -253,13 +320,26 @@ export const SimulationCentrePanel: React.FC<SimulationCentrePanelProps> = ({
               </span>
             </div>
             <p className="text-xs sm:text-sm text-[#5A718E] mt-1">
-              Generate timestamped simulated readings, switch scenarios, adjust
-              illustrative boundaries, and persist readings directly to SQLite.
-              Simulated readings are never labelled as physical sensor measurements.
+              Generate a fresh replay ID with advancing UTC timestamps, varying
+              ambient conditions, configurable fog delay duration, and illustrative
+              storage limits. Simulated readings are never labelled as physical sensor
+              measurements.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onRunFullScenario && (
+              <button
+                type="button"
+                onClick={() => void handleRunFullScenario()}
+                disabled={simStatus === 'running' || simSubmitting}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0D9488] hover:bg-[#0F766E] disabled:opacity-50 text-xs font-bold text-white border-2 border-[#16263D] shadow-[2px_2px_0px_#16263D] cursor-pointer"
+              >
+                <Activity className="w-3.5 h-3.5" />
+                <span>Run Full 9-Step Replay</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => void handleStart()}
@@ -338,7 +418,16 @@ export const SimulationCentrePanel: React.FC<SimulationCentrePanelProps> = ({
                 <button
                   key={preset.id}
                   type="button"
-                  onClick={() => setSelectedPreset(preset.id)}
+                  onClick={() => {
+                    setSelectedPreset(preset.id);
+                    if (preset.id === 'freeze_risk') {
+                      setAmbientInput('-6.0');
+                    } else if (preset.id === 'upper_excursion') {
+                      setAmbientInput('1.5');
+                    } else {
+                      setAmbientInput('-3.0');
+                    }
+                  }}
                   aria-pressed={active}
                   className={`rounded-xl border-2 p-3.5 text-left transition-all cursor-pointer ${
                     active
@@ -412,6 +501,42 @@ export const SimulationCentrePanel: React.FC<SimulationCentrePanelProps> = ({
                 className="w-full rounded-xl border border-[#D5E3F5] bg-[#F4F8FF] px-3 py-2 font-mono text-sm font-bold text-[#16263D] focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
               />
             </div>
+            <div>
+              <label
+                htmlFor="sim-ambient-temp"
+                className="block text-xs font-semibold text-[#16263D] mb-1"
+              >
+                Ambient Start (°C)
+              </label>
+              <input
+                id="sim-ambient-temp"
+                type="number"
+                step="0.5"
+                min="-40"
+                max="55"
+                value={ambientInput}
+                onChange={(e) => setAmbientInput(e.target.value)}
+                className="w-full rounded-xl border border-[#D5E3F5] bg-[#F4F8FF] px-3 py-2 font-mono text-sm font-bold text-[#16263D] focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="sim-delay-minutes"
+                className="block text-xs font-semibold text-[#16263D] mb-1"
+              >
+                Fog Delay (min)
+              </label>
+              <input
+                id="sim-delay-minutes"
+                type="number"
+                step="5"
+                min="0"
+                max="1440"
+                value={delayInput}
+                onChange={(e) => setDelayInput(e.target.value)}
+                className="w-full rounded-xl border border-[#D5E3F5] bg-[#F4F8FF] px-3 py-2 font-mono text-sm font-bold text-[#16263D] focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
+              />
+            </div>
           </div>
 
           <button
@@ -437,8 +562,8 @@ export const SimulationCentrePanel: React.FC<SimulationCentrePanelProps> = ({
             </span>
           </div>
           <p className="text-xs text-[#5A718E]">
-            Inject a custom timestamped reading into the active replay in SQLite
-            and immediately re-run the Python deterministic risk engine.
+            Inject a custom timestamped reading into the active replay in the
+            backend store and immediately re-run the Python deterministic risk engine.
           </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -525,23 +650,43 @@ export const SimulationCentrePanel: React.FC<SimulationCentrePanelProps> = ({
           <span className="w-10 h-10 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] flex items-center justify-center text-[#2563EB] shrink-0">
             <Activity className="w-5 h-5" />
           </span>
-          <div className="text-xs space-y-1">
-            <div className="font-bold text-[#16263D] text-sm">
-              Persisted Simulated Telemetry Snapshot ({readings.length} readings)
+          <div className="text-xs space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-bold text-[#16263D] text-sm">
+                Active Replay Snapshot ({safeReadings.length} simulated readings)
+              </span>
+              <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8]">
+                {shipment.active_replay_id ?? 'No active replay'}
+              </span>
+              <span
+                className={`font-mono text-[11px] font-bold px-2 py-0.5 rounded border ${
+                  riskAssessment?.is_stale
+                    ? 'bg-[#FFFBEB] border-[#FCD34D] text-[#92400E]'
+                    : 'bg-[#ECFDF5] border-[#A7F3D0] text-[#0F766E]'
+                }`}
+              >
+                {riskAssessment?.is_stale
+                  ? `STALE (${riskAssessment.reading_age_minutes?.toFixed(1) ?? '—'}m)`
+                  : `FRESH (${riskAssessment?.reading_age_minutes?.toFixed(1) ?? '0.0'}m)`}
+              </span>
             </div>
             <div className="text-[#4C627D]">
               Latest:{' '}
               <strong className="font-mono text-[#16263D]">
                 {latestSimReading ? `${latestSimReading.temp_c.toFixed(1)}°C` : 'None'}
               </strong>{' '}
+              · Delay:{' '}
+              <strong className="font-mono text-[#16263D]">
+                {shipment.delay_minutes} min
+              </strong>{' '}
               · Classification:{' '}
               <strong className="text-[#16263D]">
                 {riskAssessment?.risk_state ?? 'Insufficient monitoring data'}
-              </strong>{' '}
-              · Last Timestamp:{' '}
-              <span className="font-mono">
-                {formatISTDateTime(latestSimReading?.timestamp)}
-              </span>
+              </strong>
+            </div>
+            <div className="text-[#5A718E] font-mono text-[11px]">
+              Window Start: {formatISTDateTime(firstSimReading?.timestamp)} · End:{' '}
+              {formatISTDateTime(latestSimReading?.timestamp)}
             </div>
           </div>
         </div>

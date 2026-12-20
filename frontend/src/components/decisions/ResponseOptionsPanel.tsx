@@ -86,7 +86,7 @@ export const ResponseOptionsPanel: React.FC<ResponseOptionsPanelProps> = ({
 
       <div className="p-6">
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-          {options.map((option) => {
+          {(Array.isArray(options) ? options : []).map((option) => {
             const isSelected = selectedOption === option.option_code;
             const theme = getOptionTheme(option.option_code);
 
@@ -138,7 +138,7 @@ export const ResponseOptionsPanel: React.FC<ResponseOptionsPanelProps> = ({
                     <div className="rounded-lg bg-white/80 p-3">
                       <div className="font-bold text-[#26364A]">Required Resources</div>
                       <ul className="mt-1.5 space-y-1 text-[#26364A]/85">
-                        {option.required_resources.map((res, idx) => (
+                        {(Array.isArray(option.required_resources) ? option.required_resources : []).map((res, idx) => (
                           <li key={idx}>• {res}</li>
                         ))}
                       </ul>
@@ -149,7 +149,7 @@ export const ResponseOptionsPanel: React.FC<ResponseOptionsPanelProps> = ({
                         Operational Assumptions
                       </div>
                       <ul className="mt-1.5 space-y-1 text-[#68788C]">
-                        {option.operational_assumptions.map((assump, idx) => (
+                        {(Array.isArray(option.operational_assumptions) ? option.operational_assumptions : []).map((assump, idx) => (
                           <li key={idx}>• {assump}</li>
                         ))}
                       </ul>
@@ -161,7 +161,7 @@ export const ResponseOptionsPanel: React.FC<ResponseOptionsPanelProps> = ({
                         Potential Risks
                       </div>
                       <ul className="mt-1.5 space-y-1 text-[#26364A]/90">
-                        {option.potential_risks.map((risk, idx) => (
+                        {(Array.isArray(option.potential_risks) ? option.potential_risks : []).map((risk, idx) => (
                           <li key={idx}>• {risk}</li>
                         ))}
                       </ul>

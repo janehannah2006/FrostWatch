@@ -366,3 +366,79 @@ def test_risk_engine_handles_out_of_order_readings_deterministically():
     assert result.temperature_trend.direction == TrendDirection.COOLING
     assert len(result.excursions_detected) == 4
     assert [e.temp_c for e in result.excursions_detected] == [1.5, 0.5, -0.2, -0.6]
+
+
+def test_risk_engine_exact_trend_vs_insufficient_and_stale_historical_label():
+    from app.risk_engine.evaluator import RiskEngineConfig
+
+    engine = DeterministicRiskEngine(RiskEngineConfig(stale_after_minutes=15))
+    now = datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc)
+
+    # Single reading -> insufficient_data
+    single = [
+        Reading(
+            reading_id="single-0",
+            shipment_id="FW-001",
+            replay_id="replay-single",
+            timestamp=now,
+            elapsed_minutes=0,
+            temp_c=4.4,
+            ambient_c=-2.0,
+            reading_source="SIMULATED",
+        )
+    ]
+    single_res = engine.evaluate("FW-001", 2.0, 8.0, single, reference_time=now)
+    assert single_res.temperature_trend.direction == TrendDirection.INSUFFICIENT_DATA
+    assert single_res.temperature_trend.rate_c_per_hour is None
+    assert single_res.is_stale is False
+
+    # Valid non-uniform cooling sequence: -0.8C over 10 minutes = -4.8C/hr
+    valid_readings = [
+        Reading(
+            reading_id="cool-0",
+            shipment_id="FW-001",
+            replay_id="replay-valid",
+            timestamp=now - timedelta(minutes=10),
+            elapsed_minutes=0,
+            temp_c=5.2,
+            ambient_c=-3.0,
+            reading_source="SIMULATED",
+        ),
+        Reading(
+            reading_id="cool-1",
+            shipment_id="FW-001",
+            replay_id="replay-valid",
+            timestamp=now - timedelta(minutes=5),
+            elapsed_minutes=5,
+            temp_c=4.8,
+            ambient_c=-3.0,
+            reading_source="SIMULATED",
+        ),
+        Reading(
+            reading_id="cool-2",
+            shipment_id="FW-001",
+            replay_id="replay-valid",
+            timestamp=now,
+            elapsed_minutes=10,
+            temp_c=4.4,
+            ambient_c=-3.0,
+            reading_source="SIMULATED",
+        ),
+    ]
+    fresh_res = engine.evaluate("FW-001", 2.0, 8.0, valid_readings, reference_time=now)
+    assert fresh_res.is_stale is False
+    assert fresh_res.temperature_trend.direction == TrendDirection.COOLING
+    assert fresh_res.temperature_trend.rate_c_per_hour == pytest.approx(-4.8, abs=0.01)
+    assert any("Observed trend: cooling" in item for item in fresh_res.available_evidence)
+
+    # Same readings evaluated 40 minutes later -> marked stale and Historical (stale) trend
+    stale_res = engine.evaluate(
+        "FW-001",
+        2.0,
+        8.0,
+        valid_readings,
+        reference_time=now + timedelta(minutes=40),
+    )
+    assert stale_res.is_stale is True
+    assert stale_res.temperature_trend.direction == TrendDirection.COOLING
+    assert any("Historical (stale) trend" in item for item in stale_res.available_evidence)

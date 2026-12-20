@@ -897,3 +897,246 @@ def test_groq_exhausted_retries_and_oversized_retry_after_return_model_unavailab
 
     app_fast_fail.dependency_overrides.clear()
     monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
+
+
+def test_groq_compatible_model_uses_non_streaming_json_schema_and_distinguishes_errors(
+    test_db: SQLiteDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.agent.groq_agent import _GroqRetryStrategy
+    from app.agent.interface import AgentOutputValidationError
+
+    shipment_repo = SQLiteShipmentRepository(test_db)
+    reading_repo = SQLiteReadingRepository(test_db)
+    risk_engine = DeterministicRiskEngine()
+
+    groq_agent = GroqStrandsColdChainAgent(
+        shipment_repo=shipment_repo,
+        reading_repo=reading_repo,
+        risk_engine=risk_engine,
+        groq_api_key="dummy-groq-secret-xyz",
+        groq_model_id="openai/gpt-oss-20b",
+        temperature=0.1,
+        max_tokens=1500,
+    )
+    model = groq_agent._build_model()
+    assert model.config.get("stream") is False
+    assert model.config["params"]["max_tokens"] == groq_agent._invocation_output_limit
+
+    # Verify request formatting uses native strict json_schema without tools
+    sample_tool_spec = {
+        "name": "BedrockStructuredAnalysisOutput",
+        "description": "Structured output",
+        "inputSchema": {"json": BedrockStructuredAnalysisOutput.model_json_schema()},
+    }
+    req = model.format_request(
+        messages=[{"role": "user", "content": [{"text": "Analyze FW-001"}]}],
+        tool_specs=[sample_tool_spec],
+        system_prompt="System prompt",
+    )
+    assert req["stream"] is False
+    assert "tools" not in req
+    assert "tool_choice" not in req
+    assert req["response_format"]["type"] == "json_schema"
+    assert req["response_format"]["json_schema"]["strict"] is True
+    schema = req["response_format"]["json_schema"]["schema"]
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == set(schema["properties"].keys())
+
+    # End-to-end non-streaming response via mocked AsyncOpenAI client
+    captured_requests: list[dict[str, Any]] = []
+    valid_payload = BedrockStructuredAnalysisOutput(
+        executive_summary="Shipment FW-001 is at the lower 2.0C boundary after a 55-minute fog delay.",
+        recorded_facts=["9 SIMULATED readings descending from 5.2C to 2.0C."],
+        risk_findings=["Deterministic classification: At lower boundary."],
+        ai_interpretation="Frostwatch cannot determine vaccine viability independently.",
+        temperature_trend_explanation="Cooling rate is -4.8C/hr over 40 minutes.",
+        delay_analysis="55-minute fog delay leaves zero margin above 2.0C.",
+        possible_next_steps=["Review SEND_BACKUP_EQUIPMENT with authorized staff."],
+        operational_considerations=["No live route or clinic inventory API connected."],
+        missing_information=["Physical VVM and freeze indicator status unverified."],
+        uncertainty_and_limitations=["Telemetry is simulated."],
+        safety_notice=DEFAULT_SAFETY_NOTICE,
+    ).model_dump_json()
+
+    class _FakeCompletions:
+        async def create(self, **kwargs):
+            captured_requests.append(kwargs)
+            msg = SimpleNamespace(content=valid_payload, tool_calls=None, refusal=None)
+            choice = SimpleNamespace(message=msg, finish_reason="stop")
+            usage = SimpleNamespace(
+                prompt_tokens=300,
+                completion_tokens=200,
+                total_tokens=500,
+                prompt_tokens_details=None,
+            )
+            return SimpleNamespace(choices=[choice], usage=usage)
+
+    class _FakeAsyncOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setattr("openai.AsyncOpenAI", _FakeAsyncOpenAI)
+
+    app = _build_local_app(
+        test_db,
+        lambda sr, rr, re: GroqStrandsColdChainAgent(
+            shipment_repo=sr,
+            reading_repo=rr,
+            risk_engine=re,
+            groq_api_key="dummy-groq-secret-xyz",
+            groq_model_id="openai/gpt-oss-20b",
+        ),
+    )
+
+    with TestClient(app) as client:
+        client.post("/api/v1/scenario/start", json={"preset": "fog_delay"})
+        res = client.post("/api/v1/shipments/FW-001/analyze", json={})
+        assert res.status_code == 200
+        body = res.json()["analysis"]
+        assert body["status"] == "completed"
+        assert len(captured_requests) == 1
+        assert captured_requests[0]["stream"] is False
+        assert "tools" not in captured_requests[0]
+        assert captured_requests[0]["response_format"]["type"] == "json_schema"
+
+        # Permanent errors must NOT be retried and must map cleanly without leaking secrets
+        retry_strategy = _GroqRetryStrategy(max_attempts=4, initial_delay=0.01, max_delay=0.02)
+        bad_req_400 = type(
+            "BadRequestError",
+            (Exception,),
+            {"__module__": "openai._exceptions", "status_code": 400},
+        )("Invalid schema")
+        assert retry_strategy.is_retryable(bad_req_400) is False
+        assert isinstance(
+            GroqStrandsColdChainAgent._translate_runtime_exception(bad_req_400),
+            AgentConfigurationError,
+        )
+
+        sse_invalid_req = type(
+            "APIError",
+            (Exception,),
+            {
+                "__module__": "openai._exceptions",
+                "status_code": None,
+                "body": {"type": "invalid_request_error", "code": "tool_use_failed"},
+            },
+        )("Failed to call a function")
+        assert retry_strategy.is_retryable(sse_invalid_req) is False
+        assert isinstance(
+            GroqStrandsColdChainAgent._translate_runtime_exception(sse_invalid_req),
+            AgentConfigurationError,
+        )
+
+        sdk_parse_err = type(
+            "APIResponseValidationError",
+            (Exception,),
+            {"__module__": "openai._exceptions", "status_code": 200},
+        )("Response validation failed")
+        assert retry_strategy.is_retryable(sdk_parse_err) is False
+        assert isinstance(
+            GroqStrandsColdChainAgent._translate_runtime_exception(sdk_parse_err),
+            AgentOutputValidationError,
+        )
+
+    app.dependency_overrides.clear()
+
+
+def test_precomputed_evidence_strictly_separates_hardware_and_simulated_replays(
+    test_db: SQLiteDatabase,
+):
+    from datetime import datetime, timedelta, timezone
+    from app.agent.interface import AgentAnalysisContext
+    from app.agent.tools import collect_precomputed_evidence
+    from app.models.reading import Reading
+    from app.simulator.fog_scenario import FogScenarioSimulator
+
+    shipment_repo = SQLiteShipmentRepository(test_db)
+    reading_repo = SQLiteReadingRepository(test_db)
+    risk_engine = DeterministicRiskEngine()
+
+    now = datetime.now(timezone.utc)
+    # Seed an old replay AND a fresh active replay
+    old_replay = FogScenarioSimulator().generate_replay(
+        reference_time=now - timedelta(hours=3),
+        preset="freeze_risk",
+    )
+    active_replay = FogScenarioSimulator().generate_replay(
+        reference_time=now,
+        preset="fog_delay",
+        ambient_temp_c=-3.5,
+        delay_minutes=60,
+        vary_ambient=True,
+    )
+    shipment_repo.upsert_shipment(active_replay.shipment)
+    reading_repo.save_readings(old_replay.readings)
+    reading_repo.save_readings(active_replay.readings)
+
+    # Seed separate physical HARDWARE readings
+    hw_readings = [
+        Reading(
+            reading_id="hw-sep-1",
+            shipment_id="FW-001",
+            replay_id="hardware-stream",
+            timestamp=now - timedelta(minutes=2),
+            elapsed_minutes=0,
+            temp_c=4.4,
+            ambient_c=23.0,
+            reading_source="HARDWARE",
+            sensor_id="DS18B20-HW-01",
+        )
+    ]
+    reading_repo.save_readings(hw_readings)
+
+    active_sim_readings = reading_repo.get_readings_by_source(
+        "FW-001",
+        source_mode="SIMULATED",
+        replay_id=active_replay.replay_id,
+    )
+    risk = risk_engine.evaluate(
+        shipment_id="FW-001",
+        min_temp_c=active_replay.shipment.min_temp,
+        max_temp_c=active_replay.shipment.max_temp,
+        readings=active_sim_readings,
+        replay_id=active_replay.replay_id,
+        reference_time=now,
+    )
+
+    evidence = collect_precomputed_evidence(
+        shipment_repo=shipment_repo,
+        reading_repo=reading_repo,
+        risk_engine=risk_engine,
+        context=AgentAnalysisContext(
+            shipment=active_replay.shipment,
+            risk_assessment=risk,
+            readings=active_sim_readings,
+            available_options=[],
+        ),
+    )
+
+    history = evidence["temperature_history"]
+    assert history["active_replay_id"] == active_replay.replay_id
+    assert history["total_readings"] == 9
+    assert history["returned_readings"] == 9
+    assert all(r["source_type"].startswith("SIMULATED") for r in history["readings"])
+
+    hw_summary = evidence["hardware_telemetry"]
+    assert hw_summary["connected"] is True
+    assert hw_summary["status_label"] == "CONNECTED"
+    assert hw_summary["hardware_reading_count"] == 1
+    assert hw_summary["latest_temp_c"] == 4.4
+    assert hw_summary["recent_hardware_readings"][0]["source_type"] == "HARDWARE"
+
+    det_risk = evidence["deterministic_risk_assessment"]
+    assert det_risk["delay_minutes"] == 60
+    assert det_risk["configured_min_c"] == 2.0
+    assert det_risk["configured_max_c"] == 8.0
+    assert det_risk["data_freshness"]["status"] == "CURRENT"
+    assert det_risk["trend_status"] == "VALID"
+    assert len(det_risk["missing_information"]) >= 1

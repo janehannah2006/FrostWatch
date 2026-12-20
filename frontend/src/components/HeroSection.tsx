@@ -55,20 +55,33 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
   const [activePillarIdx, setActivePillarIdx] = useState(0);
   const [spotlightPaused, setSpotlightPaused] = useState(false);
 
+  const safeReadings = Array.isArray(readings) ? readings : [];
+  const safeExcursions = Array.isArray(riskAssessment?.excursions_detected)
+    ? riskAssessment.excursions_detected
+    : [];
+
   const payloadDisplay =
-    latestReading !== null ? `${latestReading.temp_c.toFixed(1)}°C` : '—';
+    latestReading !== null && typeof latestReading?.temp_c === 'number'
+      ? `${latestReading.temp_c.toFixed(1)}°C`
+      : '—';
   const ambientDisplay =
-    latestReading !== null ? `${latestReading.ambient_c.toFixed(1)}°C` : '—';
+    latestReading !== null && typeof latestReading?.ambient_c === 'number'
+      ? `${latestReading.ambient_c.toFixed(1)}°C`
+      : '—';
   const firstTempDisplay =
-    readings.length > 0 ? `${readings[0].temp_c.toFixed(1)}°C` : '—';
+    safeReadings.length > 0 && typeof safeReadings[0]?.temp_c === 'number'
+      ? `${safeReadings[0].temp_c.toFixed(1)}°C`
+      : '—';
   const marginDisplay =
-    riskAssessment && riskAssessment.distance_to_min_c !== null
+    riskAssessment &&
+    typeof riskAssessment.distance_to_min_c === 'number'
       ? `${riskAssessment.distance_to_min_c.toFixed(1)}°C Margin to Lower Limit`
       : 'Boundary Check Ready';
   const delayMinutes = shipment?.delay_minutes ?? 55;
-  const shipmentStatusLabel = shipment
-    ? shipment.status.replace(/_/g, ' ')
-    : 'DELAYED IN FOG';
+  const shipmentStatusLabel =
+    typeof shipment?.status === 'string' && shipment.status.length > 0
+      ? shipment.status.replace(/_/g, ' ')
+      : 'DELAYED IN FOG';
   const destinationLabel =
     shipment?.destination ?? 'Primary Health Centre Rampur, North India (Illustrative)';
   const etaDisplay = shipment ? formatISTDateTime(shipment.eta) : 'Pending';
@@ -78,7 +91,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
       id: 'monitoring',
       title: 'Temperature Monitoring',
       metric: `${payloadDisplay} Payload / ${ambientDisplay} Ambient`,
-      detail: `Tracks payload cooling slope from ${firstTempDisplay} to ${payloadDisplay} across ${readings.length || 9} IST telemetry intervals.`,
+      detail: `Tracks payload cooling slope from ${firstTempDisplay} to ${payloadDisplay} across ${safeReadings.length || 9} IST telemetry intervals.`,
       icon: Activity,
       iconBoxClass: 'bg-[#EFF6FF] border-[#16263D] text-[#2563EB]',
       shadowClass: 'shadow-[4px_4px_0px_#2563EB]',
@@ -88,7 +101,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
       title: 'AI Decision Support',
       metric: marginDisplay,
       detail:
-        'Separates deterministic telemetry evidence from unverified gaps and connects to Strands + Amazon Bedrock.',
+        'Separates deterministic telemetry evidence from unverified gaps and connects to Strands Agents + Groq API.',
       icon: BrainCircuit,
       iconBoxClass: 'bg-[#EEF2FF] border-[#16263D] text-[#4F46E5]',
       shadowClass: 'shadow-[4px_4px_0px_#4F46E5]',
@@ -110,7 +123,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
       id: 'temp-mon',
       label: 'Temperature Monitoring',
       value: `${payloadDisplay} Payload · ${ambientDisplay} Ambient`,
-      note: `Cooling ${firstTempDisplay} → ${payloadDisplay} across ${readings.length || 9} IST packets`,
+      note: `Cooling ${firstTempDisplay} → ${payloadDisplay} across ${safeReadings.length || 9} IST packets`,
       targetTab: 'monitoring' as PortalTabId,
       icon: Activity,
       iconWrap: 'bg-[#EFF6FF] border-[#16263D] text-[#2563EB]',
@@ -119,7 +132,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
     {
       id: 'ai-dec',
       label: 'AI Decision Support',
-      value: 'Strands + Bedrock Contract',
+      value: 'Strands Agents + Groq API',
       note: 'Separates verified facts from monitoring gaps',
       targetTab: 'ai-insights' as PortalTabId,
       icon: BrainCircuit,
@@ -130,7 +143,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
       id: 'human-act',
       label: 'Human-Verified Actions',
       value: 'Health Worker Audit Sign-Off',
-      note: 'Persistent SQLite approval records with IST timestamps',
+      note: 'Persistent DynamoDB / SQLite approval records with IST timestamps',
       targetTab: 'decision-history' as PortalTabId,
       icon: ShieldCheck,
       iconWrap: 'bg-[#ECFDF5] border-[#16263D] text-[#0D9488]',
@@ -140,7 +153,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
       id: 'risk-eng',
       label: 'Deterministic Risk Engine',
       value: riskAssessment?.risk_state ?? 'At lower boundary',
-      note: `${shipment?.min_temp.toFixed(1) ?? '2.0'}–${shipment?.max_temp.toFixed(1) ?? '8.0'}°C boundary check · ${riskAssessment?.excursions_detected.length ?? 0} excursions`,
+      note: `${typeof shipment?.min_temp === 'number' ? shipment.min_temp.toFixed(1) : '2.0'}–${typeof shipment?.max_temp === 'number' ? shipment.max_temp.toFixed(1) : '8.0'}°C boundary check · ${safeExcursions.length} excursions`,
       targetTab: 'monitoring' as PortalTabId,
       icon: Scale,
       iconWrap: 'bg-[#FFFBEB] border-[#16263D] text-[#B45309]',
@@ -166,7 +179,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
     return () => window.clearInterval(timer);
   }, [spotlightPaused, rollingPillars.length]);
 
-  const activePillar = rollingPillars[activePillarIdx];
+  const activePillar = rollingPillars[activePillarIdx] ?? rollingPillars[0];
   const ActivePillarIcon = activePillar.icon;
 
   return (
@@ -635,11 +648,10 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-mono text-[11px] font-extrabold uppercase tracking-wider text-[#0F766E]">
-                  {readings.length}-Interval Cooling Curve
+                  {safeReadings.length}-Interval Cooling Curve
                 </span>
                 <span className="font-mono tabular-nums text-xs font-extrabold text-[#BE123C]">
-                  {riskAssessment?.distance_to_min_c !== null &&
-                  riskAssessment?.distance_to_min_c !== undefined
+                  {typeof riskAssessment?.distance_to_min_c === 'number'
                     ? `${riskAssessment.distance_to_min_c.toFixed(1)}°C Margin`
                     : 'Evaluating'}
                 </span>
@@ -654,19 +666,19 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
             </div>
 
             <div className="rounded-lg bg-[#F4F8FF] border border-[#CFE0F5] p-3.5 space-y-2">
-              {readings.length > 0 ? (
+              {safeReadings.length > 0 ? (
                 <>
                   <div className="flex items-end justify-between gap-1.5 h-24 pt-2">
-                    {readings.map((r, i) => {
+                    {safeReadings.map((r, i) => {
                       const pct = Math.max(22, ((r.temp_c - 1.0) / 5.0) * 100);
-                      const isLast = i === readings.length - 1;
+                      const isLast = i === safeReadings.length - 1;
                       return (
                         <div
                           key={r.reading_id}
                           className="flex-1 flex flex-col items-center justify-end gap-1 h-full"
                         >
                           <span className="font-mono tabular-nums text-[9px] font-bold text-[#16263D]">
-                            {r.temp_c.toFixed(1)}
+                            {typeof r.temp_c === 'number' ? r.temp_c.toFixed(1) : '—'}
                           </span>
                           <div
                             className={`w-full rounded-t-sm border border-[#16263D] transition-all ${
@@ -679,12 +691,12 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
                     })}
                   </div>
                   <div className="flex items-center justify-between text-[10px] font-mono text-[#5A718E] pt-1 border-t border-[#D5E3F5]">
-                    <span>{formatISTTime(readings[0].timestamp)}</span>
+                    <span>{formatISTTime(safeReadings[0]?.timestamp)}</span>
                     <span className="text-[#0F766E] font-bold">
-                      MIN {(shipment?.min_temp ?? 2.0).toFixed(1)}°C
+                      MIN {typeof shipment?.min_temp === 'number' ? shipment.min_temp.toFixed(1) : '2.0'}°C
                     </span>
                     <span>
-                      {formatISTTime(readings[readings.length - 1].timestamp)}
+                      {formatISTTime(safeReadings[safeReadings.length - 1]?.timestamp)}
                     </span>
                   </div>
                 </>

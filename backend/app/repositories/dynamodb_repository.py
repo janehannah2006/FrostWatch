@@ -12,6 +12,7 @@ from botocore.config import Config as BotocoreConfig
 from botocore.exceptions import (
     BotoCoreError,
     ClientError,
+    MissingDependencyException,
     NoCredentialsError,
     PartialCredentialsError,
     ProfileNotFound,
@@ -142,6 +143,8 @@ class _DynamoDBRepositoryBase:
         if isinstance(exc, ClientError):
             code = exc.response.get("Error", {}).get("Code", "ClientError")
             return f"ClientError:{code}"
+        if isinstance(exc, MissingDependencyException):
+            return "MissingDependencyException:botocore[crt]"
         return exc.__class__.__name__
 
     @staticmethod

@@ -8,14 +8,21 @@ import re
 from typing import Any, Callable, List
 
 from strands.hooks.events import AfterInvocationEvent, AfterModelCallEvent
+from strands.models._native_output import to_native_output_schema
 from strands.retry import ExponentialBackoff, ModelRetryStrategy
 from strands.retry.retry_strategy import RetryDecision
+from strands.types.exceptions import (
+    ContextWindowOverflowException,
+    ModelThrottledException,
+    StructuredOutputException,
+)
 
 from app.agent.interface import (
     AgentAnalysisContext,
     AgentAnalysisError,
     AgentConfigurationError,
     AgentNotConfiguredError,
+    BedrockStructuredAnalysisOutput,
 )
 from app.agent.strands_base import StrandsColdChainAgentBase
 from app.agent.tools import collect_precomputed_evidence
@@ -40,14 +47,23 @@ All authoritative shipment metadata, telemetry summary, deterministic Python ris
 
 CRITICAL RULES:
 1. Do NOT attempt to invoke extra evidence-lookup tools; analyze the pre-collected evidence directly and return the structured analysis payload immediately.
-2. NEVER invent sensor readings, temperatures, timestamps, clinic availability, weather, or route data.
-3. NEVER alter or override the authoritative deterministic risk_classification provided in deterministic_risk_assessment.
-4. Clearly separate:
-   - recorded_facts (directly observed in shipment_details and temperature_history, explicitly noting SIMULATED vs HARDWARE counts)
-   - risk_findings (grounded in deterministic_risk_assessment)
-   - ai_interpretation (clear operational synthesis of thermal trend, delay impact, and risk)
-   - missing_information (gaps, stale telemetry, lack of physical vial/VVM inspection)
-   - possible_next_steps & operational_considerations (explicitly comparing the three response_options — WAIT_FOR_VAN, DIVERT_TO_ALTERNATIVE_CLINIC, SEND_BACKUP_EQUIPMENT — using their pre-collected trade-offs and constraints)
+2. NEVER invent sensor readings, temperatures, timestamps, trends, clinic availability, weather, or route data. Every number, timestamp, and rate you cite must come verbatim from PRECOLLECTED_EVIDENCE_JSON.
+3. NEVER alter or override the authoritative deterministic risk_classification or temperature_trend provided in deterministic_risk_assessment. If trend_status is 'INSUFFICIENT_DATA' or temperature_trend.rate_c_per_hour is null, state that trend data is insufficient—never calculate or estimate a slope yourself.
+4. Strictly separate SIMULATED active-replay telemetry (temperature_history) from physical sensor telemetry (hardware_telemetry). NEVER combine hardware and simulated readings into one trend, NEVER claim hardware and simulated data confirm each other, and accurately state hardware_telemetry.status_label (CONNECTED, STALE, or DISCONNECTED) and last_reading_at_utc.
+5. If deterministic_risk_assessment.data_freshness.is_stale is true or risk_classification is 'Insufficient monitoring data', explicitly state in executive_summary and ai_interpretation that the assessment is based on stale or insufficient monitoring data.
+6. Clearly populate all structured fields:
+   - executive_summary (string, 10-1200 chars)
+   - recorded_facts (non-empty list of strings directly observed in shipment_details and temperature_history, explicitly noting SIMULATED vs HARDWARE counts)
+   - risk_findings (non-empty list of strings grounded in deterministic_risk_assessment)
+   - ai_interpretation (string, 10-2000 chars: clear operational synthesis of thermal trend, delay impact, and risk)
+   - temperature_trend_explanation (string, 5-1000 chars)
+   - delay_analysis (string, 5-1000 chars)
+   - possible_next_steps (non-empty list of strings)
+   - operational_considerations (list of strings explicitly comparing WAIT_FOR_VAN, DIVERT_TO_ALTERNATIVE_CLINIC, SEND_BACKUP_EQUIPMENT)
+   - missing_information (list of strings: gaps, stale telemetry, lack of physical vial/VVM inspection)
+   - uncertainty_and_limitations (list of strings)
+   - safety_notice (string, 10-800 chars)
+   Keep all narrative fields concise (1-3 crisp sentences) and list items brief (2-4 items per list) so the entire JSON object completes well within token limits.
 5. NEVER independently approve, reject, or divert a shipment, NEVER declare vaccines safe or unsafe to administer, and NEVER tell the worker to administer, use, or discard vaccines.
    Human approval remains mandatory. Always state in safety_notice that vaccine-specific assessment and final operational or clinical decisions must follow official cold-chain guidance and authorized human verification."""
 
@@ -105,6 +121,70 @@ def extract_retry_after_seconds(exception: BaseException | None) -> float | None
     return None
 
 
+def _build_groq_strict_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Convert a Pydantic JSON schema into Groq/OpenAI strict json_schema format."""
+    converted = to_native_output_schema(schema)
+
+    def _enforce_strict(node: Any) -> Any:
+        if not isinstance(node, dict):
+            return node
+        result = dict(node)
+        result.pop("minItems", None)
+        result.pop("maxItems", None)
+        if result.get("type") == "object" and isinstance(result.get("properties"), dict):
+            props = {k: _enforce_strict(v) for k, v in result["properties"].items()}
+            result["properties"] = props
+            result["required"] = list(props.keys())
+            result["additionalProperties"] = False
+        if isinstance(result.get("items"), dict):
+            result["items"] = _enforce_strict(result["items"])
+        for composite_key in ("anyOf", "oneOf", "allOf"):
+            if isinstance(result.get(composite_key), list):
+                result[composite_key] = [_enforce_strict(v) for v in result[composite_key]]
+        if isinstance(result.get("$defs"), dict):
+            result["$defs"] = {k: _enforce_strict(v) for k, v in result["$defs"].items()}
+        return result
+
+    return _enforce_strict(converted)
+
+
+def classify_groq_openai_exception(exception: BaseException) -> str | None:
+    """Classify an OpenAI-SDK exception from Groq into retryable vs permanent categories."""
+    if not type(exception).__module__.startswith("openai"):
+        return None
+    cls_name = exception.__class__.__name__
+    status_code = getattr(exception, "status_code", None)
+    body = getattr(exception, "body", None)
+    body_code = str(body.get("code") or "").lower() if isinstance(body, dict) else ""
+    body_type = str(body.get("type") or "").lower() if isinstance(body, dict) else ""
+
+    if cls_name == "APIResponseValidationError":
+        return "response_validation"
+    if (
+        cls_name in {"AuthenticationError", "PermissionDeniedError"}
+        or status_code in (401, 403)
+        or body_type in {"authentication_error", "permission_error"}
+        or body_code in {"invalid_api_key", "permission_denied"}
+    ):
+        return "auth"
+    if cls_name == "RateLimitError" or status_code == 429 or body_code == "rate_limit_exceeded":
+        return "rate_limit"
+    if (
+        cls_name in {"BadRequestError", "NotFoundError", "UnprocessableEntityError"}
+        or status_code in (400, 404, 422)
+        or body_type == "invalid_request_error"
+        or body_code in {"model_not_found", "model_decommissioned", "json_validate_failed"}
+    ):
+        return "invalid_request"
+    if cls_name == "InternalServerError" or (isinstance(status_code, int) and status_code >= 500):
+        return "server"
+    if cls_name in {"APIConnectionError", "APITimeoutError"}:
+        return "network"
+    if status_code is None:
+        return "transient_stream"
+    return "server"
+
+
 class _GroqRetryStrategy(ModelRetryStrategy):
     """Bounded retry strategy respecting Retry-After with jittered exponential backoff."""
 
@@ -144,14 +224,9 @@ class _GroqRetryStrategy(ModelRetryStrategy):
     def is_retryable(self, exception: Exception) -> bool:
         if super().is_retryable(exception):
             return True
-        if type(exception).__module__.startswith("openai"):
-            status_code = getattr(exception, "status_code", None)
-            if status_code in (401, 403, 404, 422):
-                return False
-            if status_code == 429 or (isinstance(status_code, int) and status_code >= 500):
-                return True
-            if status_code is None or "failed to call a function" in str(exception).lower():
-                return True
+        kind = classify_groq_openai_exception(exception)
+        if kind is not None:
+            return kind in {"rate_limit", "server", "network", "transient_stream"}
         return False
 
     async def compute_retry_decision(self, event: AfterModelCallEvent) -> RetryDecision:
@@ -362,6 +437,8 @@ class GroqStrandsColdChainAgent(StrandsColdChainAgentBase):
             )
 
         try:
+            import openai
+            from strands.models._openai_errors import classify_openai_error
             from strands.models.openai import OpenAIModel
         except (ImportError, ModuleNotFoundError) as exc:
             raise AgentConfigurationError(
@@ -369,8 +446,10 @@ class GroqStrandsColdChainAgent(StrandsColdChainAgentBase):
                 "Install 'openai' and provide GROQ_API_KEY."
             ) from exc
 
+        structured_tool_name = BedrockStructuredAnalysisOutput.__name__
+
         class _GroqCompatibleOpenAIModel(OpenAIModel):
-            """Strips unsupported reasoningContent blocks on multi-turn Chat Completions requests."""
+            """Non-streaming Groq Chat Completions adapter using native json_schema for structured output."""
 
             @classmethod
             def format_request_messages(
@@ -399,9 +478,153 @@ class GroqStrandsColdChainAgent(StrandsColdChainAgentBase):
                     **kwargs,
                 )
 
+            @staticmethod
+            def _extract_single_structured_tool(tool_specs: list[Any] | None) -> Any | None:
+                if tool_specs and len(tool_specs) == 1 and tool_specs[0].get("name") == structured_tool_name:
+                    return tool_specs[0]
+                return None
+
+            def format_request(
+                self,
+                messages: Any,
+                tool_specs: list[Any] | None = None,
+                system_prompt: str | None = None,
+                tool_choice: Any | None = None,
+                *,
+                system_prompt_content: list[Any] | None = None,
+                agent_metadata: Any | None = None,
+                **kwargs: Any,
+            ) -> dict[str, Any]:
+                request = super().format_request(
+                    messages,
+                    tool_specs,
+                    system_prompt,
+                    tool_choice,
+                    system_prompt_content=system_prompt_content,
+                    agent_metadata=agent_metadata,
+                    **kwargs,
+                )
+                structured_spec = self._extract_single_structured_tool(tool_specs)
+                if structured_spec is not None:
+                    raw_schema = structured_spec["inputSchema"]["json"]
+                    request["response_format"] = {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": structured_tool_name,
+                            "strict": True,
+                            "schema": _build_groq_strict_json_schema(raw_schema),
+                        },
+                    }
+                    request.pop("tools", None)
+                    request.pop("tool_choice", None)
+                elif not request.get("tools"):
+                    request.pop("tools", None)
+                    request.pop("tool_choice", None)
+                return request
+
+            def _format_structured_non_streaming_response(
+                self, response: Any, tool_name: str
+            ) -> list[Any]:
+                choices = getattr(response, "choices", None) or []
+                choice = choices[0] if choices else None
+                message = getattr(choice, "message", None)
+                refusal = getattr(message, "refusal", None)
+                if refusal:
+                    raise StructuredOutputException(
+                        f"Groq model refused structured output request: {refusal}"
+                    )
+
+                content = getattr(message, "content", None)
+                tool_calls = getattr(message, "tool_calls", None) or []
+                finish_reason = getattr(choice, "finish_reason", None)
+                if not tool_calls and isinstance(content, str) and content.strip() and finish_reason != "length":
+                    try:
+                        parsed = json.loads(content)
+                    except json.JSONDecodeError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        chunks = [
+                            self.format_chunk({"chunk_type": "message_start"}),
+                            {
+                                "contentBlockStart": {
+                                    "start": {
+                                        "toolUse": {
+                                            "name": tool_name,
+                                            "toolUseId": "groq-structured-1",
+                                        }
+                                    }
+                                }
+                            },
+                            {
+                                "contentBlockDelta": {
+                                    "delta": {"toolUse": {"input": content}}
+                                }
+                            },
+                            self.format_chunk({"chunk_type": "content_stop"}),
+                            self.format_chunk({"chunk_type": "message_stop", "data": "tool_calls"}),
+                        ]
+                        if usage := getattr(response, "usage", None):
+                            chunks.append(self.format_chunk({"chunk_type": "metadata", "data": usage}))
+                        return chunks
+
+                return super()._format_non_streaming_response(response)
+
+            async def stream(
+                self,
+                messages: Any,
+                tool_specs: list[Any] | None = None,
+                system_prompt: str | None = None,
+                *,
+                tool_choice: Any | None = None,
+                agent_metadata: Any | None = None,
+                **kwargs: Any,
+            ):
+                structured_spec = self._extract_single_structured_tool(tool_specs)
+                if self.config.get("stream", False) is False and structured_spec is not None:
+                    request = self.format_request(
+                        messages,
+                        tool_specs,
+                        system_prompt,
+                        tool_choice,
+                        agent_metadata=agent_metadata,
+                    )
+                    async with self._get_client() as client:
+                        try:
+                            response = await client.chat.completions.create(**request)
+                        except openai.APIError as error:
+                            error_kind = classify_openai_error(error)
+                            if error_kind == "throttling":
+                                logger.warning("Groq threw rate limit error")
+                                raise ModelThrottledException(str(error)) from error
+                            if error_kind == "context_overflow":
+                                logger.warning("Groq threw context window overflow error")
+                                raise ContextWindowOverflowException(str(error)) from error
+                            raise
+
+                    for chunk in self._format_structured_non_streaming_response(
+                        response, structured_tool_name
+                    ):
+                        yield chunk
+                    return
+
+                async for chunk in super().stream(
+                    messages,
+                    tool_specs,
+                    system_prompt,
+                    tool_choice=tool_choice,
+                    agent_metadata=agent_metadata,
+                    **kwargs,
+                ):
+                    yield chunk
+
+        effective_max_tokens = self.max_tokens
+        if self.groq_model_id and "gpt-oss" in self.groq_model_id.lower():
+            # Reasoning tokens share max_tokens with the final JSON output; match _invocation_output_limit.
+            effective_max_tokens = self._invocation_output_limit
+
         model_params: dict[str, Any] = {
             "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
+            "max_tokens": effective_max_tokens,
         }
         if self.groq_model_id and "gpt-oss" in self.groq_model_id.lower():
             # Minimize reasoning token burn under Groq's 8K TPM limit while preserving schema support.
@@ -416,6 +639,7 @@ class GroqStrandsColdChainAgent(StrandsColdChainAgentBase):
                     "max_retries": 0,
                 },
                 model_id=self.groq_model_id,
+                stream=False,
                 params=model_params,
             )
         except AgentAnalysisError:

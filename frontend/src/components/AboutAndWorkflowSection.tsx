@@ -72,13 +72,29 @@ export const AboutAndWorkflowSection: React.FC<AboutAndWorkflowSectionProps> = (
   latestReading,
   riskAssessment,
 }) => {
-  const firstTemp = readings.length > 0 ? `${readings[0].temp_c.toFixed(1)}°C` : '5.2°C';
-  const lastTemp = latestReading ? `${latestReading.temp_c.toFixed(1)}°C` : '2.0°C';
-  const ambientTemp = latestReading ? `${latestReading.ambient_c.toFixed(1)}°C` : '-3.0°C';
-  const minTemp = shipment ? shipment.min_temp.toFixed(1) : '2.0';
-  const maxTemp = shipment ? shipment.max_temp.toFixed(1) : '8.0';
+  const safeReadings = Array.isArray(readings) ? readings : [];
+  const firstTemp =
+    safeReadings.length > 0 && typeof safeReadings[0]?.temp_c === 'number'
+      ? `${safeReadings[0].temp_c.toFixed(1)}°C`
+      : '5.2°C';
+  const lastTemp =
+    latestReading && typeof latestReading.temp_c === 'number'
+      ? `${latestReading.temp_c.toFixed(1)}°C`
+      : '2.0°C';
+  const ambientTemp =
+    latestReading && typeof latestReading.ambient_c === 'number'
+      ? `${latestReading.ambient_c.toFixed(1)}°C`
+      : '-3.0°C';
+  const minTemp =
+    shipment && typeof shipment.min_temp === 'number'
+      ? shipment.min_temp.toFixed(1)
+      : '2.0';
+  const maxTemp =
+    shipment && typeof shipment.max_temp === 'number'
+      ? shipment.max_temp.toFixed(1)
+      : '8.0';
   const marginText =
-    riskAssessment && riskAssessment.distance_to_min_c !== null
+    riskAssessment && typeof riskAssessment.distance_to_min_c === 'number'
       ? `${riskAssessment.distance_to_min_c.toFixed(1)}°C`
       : '0.0°C';
   const riskStateText = riskAssessment?.risk_state ?? 'AT LOWER BOUNDARY';
@@ -135,9 +151,9 @@ export const AboutAndWorkflowSection: React.FC<AboutAndWorkflowSectionProps> = (
     },
     {
       stage: 'STAGE 3 · AI AGENT',
-      title: 'Strands + Bedrock Interface',
+      title: 'Strands + Groq AI Interface',
       description:
-        'Structured Python agent contract ready for Strands Agents and Amazon Bedrock to synthesize evidence and explain operational options.',
+        'Structured Python agent contract powered by Strands Agents and Groq API (openai/gpt-oss-20b) to synthesize evidence and explain operational options.',
       icon: Sparkles,
       tint: 'bg-[#EEF2FF] border-[#16263D]',
       stageColor: 'text-[#4F46E5]',
@@ -159,7 +175,7 @@ export const AboutAndWorkflowSection: React.FC<AboutAndWorkflowSectionProps> = (
       stage: 'STAGE 4 · HUMAN DECISION',
       title: 'Verified Operational Sign-Off',
       description:
-        'A rural health worker reviews response plans, enters field notes, and persists an accountable human-approved decision in SQLite.',
+        'A rural health worker reviews response plans, enters field notes, and persists an accountable human-approved decision in DynamoDB / SQLite.',
       icon: UserCheck,
       tint: 'bg-[#ECFDF5] border-[#16263D]',
       stageColor: 'text-[#0F766E]',
@@ -230,7 +246,7 @@ export const AboutAndWorkflowSection: React.FC<AboutAndWorkflowSectionProps> = (
                 </span>
               </div>
               <p className="text-sm text-[#354C6B] leading-relaxed">
-                Inspect {readings.length || 9} interval readings cooling from{' '}
+                Inspect {safeReadings.length || 9} interval readings cooling from{' '}
                 {firstTemp} down to {lastTemp} as ambient North India fog air
                 drops to {ambientTemp}.
               </p>

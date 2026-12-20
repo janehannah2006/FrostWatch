@@ -13,7 +13,7 @@ from app.repositories.interfaces import ReadingRepository, ShipmentRepository
 from app.risk_engine.evaluator import DeterministicRiskEngine, RiskAssessment
 
 MAX_HISTORY_READINGS = 50
-MAX_PRECOLLECTED_READINGS = 8
+MAX_PRECOLLECTED_READINGS = 24
 
 
 def _parse_iso_utc(value: str) -> datetime:
@@ -115,6 +115,9 @@ def build_temperature_history_payload(
 def build_deterministic_risk_payload(
     assessment: RiskAssessment,
     expected_interval_minutes: int,
+    *,
+    stale_after_minutes: int | None = None,
+    delay_minutes: int | None = None,
 ) -> Dict[str, Any]:
     """Serialize authoritative Python deterministic risk findings."""
     excursion_duration_minutes = 0.0
@@ -127,7 +130,20 @@ def build_deterministic_risk_payload(
     elif len(assessment.excursions_detected) == 1:
         excursion_duration_minutes = float(expected_interval_minutes)
 
-    return {
+    freshness: Dict[str, Any] = {
+        "status": "STALE" if assessment.is_stale else "CURRENT",
+        "is_stale": assessment.is_stale,
+        "reading_age_minutes": assessment.reading_age_minutes,
+        "latest_reading_at": (
+            assessment.latest_reading_at.isoformat()
+            if assessment.latest_reading_at
+            else None
+        ),
+    }
+    if stale_after_minutes is not None:
+        freshness["stale_threshold_minutes"] = stale_after_minutes
+
+    payload: Dict[str, Any] = {
         "shipment_id": assessment.shipment_id,
         "replay_id": assessment.replay_id,
         "risk_classification": assessment.risk_state.value,
@@ -136,25 +152,25 @@ def build_deterministic_risk_payload(
         "configured_max_c": assessment.configured_max_c,
         "distance_to_min_c": assessment.distance_to_min_c,
         "distance_to_max_c": assessment.distance_to_max_c,
+        "trend_status": (
+            "INSUFFICIENT_DATA"
+            if assessment.temperature_trend.direction.value == "insufficient_data"
+            else "VALID"
+        ),
         "temperature_trend": assessment.temperature_trend.model_dump(mode="json"),
         "detected_excursions": [
             e.model_dump(mode="json") for e in assessment.excursions_detected
         ],
         "excursion_count": len(assessment.excursions_detected),
         "excursion_duration_minutes": excursion_duration_minutes,
-        "data_freshness": {
-            "is_stale": assessment.is_stale,
-            "reading_age_minutes": assessment.reading_age_minutes,
-            "latest_reading_at": (
-                assessment.latest_reading_at.isoformat()
-                if assessment.latest_reading_at
-                else None
-            ),
-        },
+        "data_freshness": freshness,
         "evidence": assessment.available_evidence,
         "missing_information": assessment.missing_information,
         "limitations": assessment.limitations,
     }
+    if delay_minutes is not None:
+        payload["delay_minutes"] = delay_minutes
+    return payload
 
 
 def build_response_options_payload(
@@ -176,22 +192,80 @@ def build_response_options_payload(
     }
 
 
+def _build_hardware_telemetry_summary(
+    hw_readings: List[Reading],
+    stale_after_minutes: int,
+) -> Dict[str, Any]:
+    """Summarize physical ESP32 + DS18B20 hardware telemetry strictly separately from simulated replays."""
+    if not hw_readings:
+        return {
+            "status_label": "DISCONNECTED",
+            "connected": False,
+            "sensor_id": None,
+            "last_reading_at_utc": None,
+            "freshness_minutes": None,
+            "latest_temp_c": None,
+            "hardware_reading_count": 0,
+            "recent_hardware_readings": [],
+            "separation_note": (
+                "No physical hardware sensor readings are connected. "
+                "Do NOT describe simulated readings as physical sensor confirmation."
+            ),
+        }
+
+    sorted_hw = sorted(hw_readings, key=lambda r: r.timestamp)
+    latest_hw = sorted_hw[-1]
+    latest_ts = (
+        latest_hw.timestamp.replace(tzinfo=timezone.utc)
+        if latest_hw.timestamp.tzinfo is None
+        else latest_hw.timestamp.astimezone(timezone.utc)
+    )
+    age_min = round((datetime.now(timezone.utc) - latest_ts).total_seconds() / 60.0, 2)
+    is_fresh = age_min <= float(stale_after_minutes)
+
+    return {
+        "status_label": "CONNECTED" if is_fresh else "STALE",
+        "connected": is_fresh,
+        "sensor_id": latest_hw.sensor_id or "ESP32-DS18B20",
+        "last_reading_at_utc": latest_ts.isoformat(),
+        "freshness_minutes": age_min,
+        "latest_temp_c": latest_hw.temp_c,
+        "hardware_reading_count": len(sorted_hw),
+        "recent_hardware_readings": [
+            {
+                "reading_id": r.reading_id,
+                "timestamp_utc": r.timestamp.isoformat(),
+                "temp_c": r.temp_c,
+                "ambient_c": r.ambient_c,
+                "source_type": r.reading_source,
+                "sensor_id": r.sensor_id or "ESP32-DS18B20",
+            }
+            for r in sorted_hw[-3:]
+        ],
+        "separation_note": (
+            "Physical hardware telemetry is strictly separate from active simulated replay telemetry. "
+            "NEVER merge simulated and hardware readings into one trend or claim hardware confirms simulated readings."
+        ),
+    }
+
+
 def collect_precomputed_evidence(
     shipment_repo: ShipmentRepository,
     reading_repo: ReadingRepository,
     risk_engine: DeterministicRiskEngine,
     context: AgentAnalysisContext,
 ) -> Dict[str, Any]:
-    """Retrieve and bundle all deterministic shipment evidence in Python before LLM invocation.
+    """Retrieve and bundle deterministic active-replay simulated evidence separately from hardware telemetry.
 
     Eliminates redundant multi-turn model tool calls while keeping deterministic Python risk
-    classification authoritative and strictly separating SIMULATED vs HARDWARE counts.
+    classification and trend calculations authoritative and strictly separating SIMULATED vs HARDWARE streams.
     """
     shipment = shipment_repo.get_shipment(context.shipment.shipment_id) or context.shipment
-    sim_readings = list(context.readings)
+    sim_readings = [r for r in context.readings if r.reading_source != "HARDWARE"]
     if not sim_readings and shipment.active_replay_id:
-        sim_readings = reading_repo.get_readings(
+        sim_readings = reading_repo.get_readings_by_source(
             shipment_id=shipment.shipment_id,
+            source_mode="SIMULATED",
             replay_id=shipment.active_replay_id,
             ascending=True,
         )
@@ -203,19 +277,27 @@ def collect_precomputed_evidence(
     )
 
     options = context.available_options or get_default_response_options()
+    # Pass ONLY active-replay simulated readings into temperature_history.readings so hardware is never mixed in.
     history_payload = build_temperature_history_payload(
         shipment,
         sim_readings,
-        hw_readings,
+        [],
         max_readings=MAX_PRECOLLECTED_READINGS,
     )
+    history_payload["hardware_reading_count"] = len(hw_readings)
 
     return {
         "shipment_details": build_shipment_details_payload(shipment),
         "temperature_history": history_payload,
+        "hardware_telemetry": _build_hardware_telemetry_summary(
+            hw_readings,
+            stale_after_minutes=risk_engine.config.stale_after_minutes,
+        ),
         "deterministic_risk_assessment": build_deterministic_risk_payload(
             context.risk_assessment,
             risk_engine.config.expected_interval_minutes,
+            stale_after_minutes=risk_engine.config.stale_after_minutes,
+            delay_minutes=shipment.delay_minutes,
         ),
         "response_options": build_response_options_payload(shipment, options),
     }

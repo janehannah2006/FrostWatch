@@ -26,7 +26,7 @@ export const AiAnalysisPanel: React.FC<AiAnalysisPanelProps> = ({
         <div>
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#553C8B]">
             <Bot className="h-4 w-4" />
-            AI-Assisted Analysis (Strands Agents + Amazon Bedrock)
+            AI-Assisted Analysis (Strands Agents + Groq API)
           </div>
           <h3
             id="ai-analysis-heading"
@@ -85,7 +85,7 @@ export const AiAnalysisPanel: React.FC<AiAnalysisPanelProps> = ({
                     <Sparkles className="h-3 w-3" />
                     {isError
                       ? analysis?.analysis_status ?? 'error'
-                      : 'Phase 2 Integration Pending'}
+                      : 'Groq API Integration Ready'}
                   </span>
                 </div>
                 <p
@@ -94,7 +94,7 @@ export const AiAnalysisPanel: React.FC<AiAnalysisPanelProps> = ({
                   }`}
                 >
                   {analysis?.message ??
-                    'Strands Agents and Amazon Bedrock integration is pending for Phase 2. Deterministic risk evaluation, temperature monitoring, and human decision approval remain fully operational.'}
+                    'Strands Agents + Groq API integration is available on demand. Deterministic risk evaluation, temperature monitoring, and human decision approval remain fully operational.'}
                 </p>
                 {analysis?.evaluated_at && (
                   <p className="mt-2 text-xs text-[#68788C]">
@@ -122,7 +122,7 @@ export const AiAnalysisPanel: React.FC<AiAnalysisPanelProps> = ({
                 >
                   <div className="text-xs font-bold text-[#26364A]">{slot}</div>
                   <div className="mt-1 text-xs text-[#68788C]">
-                    Awaiting Strands + Bedrock integration (Phase 2)
+                    Awaiting Strands + Groq API analysis trigger
                   </div>
                 </div>
               ))}
@@ -135,7 +135,7 @@ export const AiAnalysisPanel: React.FC<AiAnalysisPanelProps> = ({
                 Agent Findings
               </h4>
               <ul className="mt-2 space-y-1.5 text-sm text-[#26364A]">
-                {analysis.findings.map((f, idx) => (
+                {(Array.isArray(analysis?.findings) ? analysis.findings : []).map((f, idx) => (
                   <li key={idx}>• {f}</li>
                 ))}
               </ul>

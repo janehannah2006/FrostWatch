@@ -68,7 +68,7 @@ export const SiteFooter: React.FC<SiteFooterProps> = ({ onSelectPage }) => {
               </li>
               <li className="flex items-center gap-2">
                 <BrainCircuit className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                <span>Strands Agents + Amazon Bedrock Interface (Phase 2)</span>
+                <span>Strands Agents + Groq API (openai/gpt-oss-20b)</span>
               </li>
               <li className="flex items-center gap-2">
                 <UserCheck className="w-3.5 h-3.5 text-teal-400 shrink-0" />

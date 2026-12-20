@@ -170,8 +170,9 @@ class DeterministicRiskEngine:
         ]
 
         if trend.direction != TrendDirection.INSUFFICIENT_DATA and trend.rate_c_per_hour is not None:
+            trend_prefix = "Historical (stale) trend" if is_stale else "Observed trend"
             available_evidence.append(
-                f"Observed trend: {trend.direction.value} at {trend.rate_c_per_hour:+.2f}°C/hour "
+                f"{trend_prefix}: {trend.direction.value} at {trend.rate_c_per_hour:+.2f}°C/hour "
                 f"({trend.delta_c:+.1f}°C over {trend.observation_window_minutes:.0f} min)."
             )
 

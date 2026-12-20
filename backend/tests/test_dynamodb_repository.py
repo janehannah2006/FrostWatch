@@ -376,3 +376,28 @@ def test_api_workflow_survives_dynamodb_outage_via_sqlite_fallback(
         assert approve.status_code == 201
 
     app.dependency_overrides.clear()
+
+
+def test_botocore_crt_login_dependency_installed_and_missing_dep_fallback_clear(
+    test_db: SQLiteDatabase,
+):
+    import botocore.credentials
+    from botocore.exceptions import MissingDependencyException
+
+    assert botocore.credentials.EC is not None
+    err = MissingDependencyException(msg='You will need to pip install "botocore[crt]"')
+    assert (
+        DynamoDBShipmentRepository._describe_aws_failure(err)
+        == "MissingDependencyException:botocore[crt]"
+    )
+
+    class _MissingDepTable:
+        def get_item(self, **kwargs):
+            raise err
+
+    repo = DynamoDBShipmentRepository(
+        table_name="FrostWatchShipments",
+        fallback_repo=SQLiteShipmentRepository(test_db),
+        table=_MissingDepTable(),
+    )
+    assert repo.get_shipment("FW-001") is None

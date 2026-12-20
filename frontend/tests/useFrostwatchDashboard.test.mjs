@@ -832,3 +832,537 @@ test('concurrent rapid button submissions are deduplicated while sequential subm
   assert.equal(a2, null);
   assert.equal(approvePostCount, 1);
 });
+
+test('hook separates hardware telemetry from simulated telemetry and clears stale AI analysis on new replay', async () => {
+  const baseResponse = createMockShipmentResponse();
+  let activeReplayId = 'replay-alpha';
+
+  const apiMock = {
+    async getShipment() {
+      return {
+        ...baseResponse,
+        shipment: {
+          ...baseResponse.shipment,
+          active_replay_id: activeReplayId,
+        },
+        hardware_status: {
+          connected: false,
+          status_label: 'STALE',
+          sensor_id: 'DS18B20-HW',
+          shipment_id: 'FW-001',
+          reading_source: 'HARDWARE',
+          last_reading_at: '2026-12-20T08:01:00Z',
+          freshness_minutes: 95.0,
+          latest_temp_c: 4.4,
+          message: 'Last hardware reading recorded 95m ago (stale).',
+        },
+      };
+    },
+    async getReadings(_id, _order, source = 'SIMULATED') {
+      if (source === 'HARDWARE') {
+        return {
+          shipment_id: 'FW-001',
+          source_filter: 'HARDWARE',
+          count: 1,
+          readings: [
+            {
+              reading_id: 'hw-1',
+              shipment_id: 'FW-001',
+              replay_id: 'hardware',
+              timestamp: '2026-12-20T08:01:00Z',
+              elapsed_minutes: 0,
+              temp_c: 4.4,
+              ambient_c: 21.0,
+              reading_source: 'HARDWARE',
+              sensor_id: 'DS18B20-HW',
+            },
+          ],
+        };
+      }
+      return {
+        shipment_id: 'FW-001',
+        active_replay_id: activeReplayId,
+        source_filter: 'SIMULATED',
+        count: 1,
+        readings: [createMockShipmentResponse().latest_reading],
+      };
+    },
+    async getRisk() {
+      return {
+        assessment: {
+          ...createMockRiskAssessment(),
+          replay_id: activeReplayId,
+        },
+      };
+    },
+    async getDecisions() {
+      return { shipment_id: 'FW-001', count: 0, decisions: [] };
+    },
+    async startScenario() {
+      activeReplayId = 'replay-beta';
+      return {
+        message: 'Started',
+        replay_id: activeReplayId,
+        preset: 'fog_delay',
+        shipment_id: 'FW-001',
+        readings_generated: 9,
+        reading_source: 'SIMULATED',
+      };
+    },
+    async ingestSimulatedReading(_id, payload) {
+      return {
+        message: 'Persisted',
+        reading: {
+          ...baseResponse.latest_reading,
+          temp_c: payload.temp_c,
+        },
+        shipment: { ...baseResponse.shipment, active_replay_id: activeReplayId },
+        assessment: { ...createMockRiskAssessment(), replay_id: activeReplayId },
+      };
+    },
+    async updateBoundaries() {
+      return baseResponse;
+    },
+    async approveDecision() {
+      throw new Error('Unused');
+    },
+    async analyzeShipment() {
+      return {
+        analysis: {
+          status: 'completed',
+          configured: true,
+          provider: 'Strands Agents + Groq API',
+          model_id: 'openai/gpt-oss-20b',
+          replay_id: activeReplayId,
+          analysis_status: 'ok',
+          message: 'Completed',
+          shipment_id: 'FW-001',
+          evaluated_at: '2026-12-20T10:00:00Z',
+          deterministic_risk_state: 'At lower boundary',
+          summary: 'Mocked analysis',
+          findings: ['Within lower boundary'],
+          evidence_retrieved: [],
+          temperature_trend_explanation: 'Cooling at -4.8C/hr',
+          delay_analysis: '55m fog delay',
+          operational_considerations: [],
+          recommended_options: [],
+          missing_information: [],
+          uncertainty_and_limitations: [],
+          safety_notice: 'Advisory only',
+          required_setup_steps: [],
+          ai_interpretation: 'Monitor close to lower threshold.',
+        },
+      };
+    },
+  };
+
+  const { renderHook, effects } = await loadHookWithHarness(apiMock);
+  let hook = renderHook();
+  effects[0].fn();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  hook = renderHook();
+
+  assert.equal(hook.hardwareStatus?.sensor_id, 'DS18B20-HW');
+  assert.equal(hook.hardwareStatus?.status_label, 'STALE');
+  assert.equal(hook.hardwareReadings.length, 1);
+  assert.equal(hook.hardwareReadings[0].reading_source, 'HARDWARE');
+  assert.ok(hook.readings.every((r) => r.reading_source !== 'HARDWARE'));
+
+  await hook.triggerAiAnalysis();
+  hook = renderHook();
+  assert.equal(hook.agentAnalysis?.replay_id, 'replay-alpha');
+
+  // Starting a fresh scenario must invalidate prior replay's AI analysis
+  await hook.replayFogScenario({ preset: 'fog_delay', ambientTemp: -4.0, delayMinutes: 70 });
+  hook = renderHook();
+  assert.equal(hook.shipment?.active_replay_id, 'replay-beta');
+  assert.equal(hook.agentAnalysis, null);
+});
+
+test('UI components use Groq API architecture labels and contain no outdated Bedrock Phase 2 strings', async () => {
+  const srcFiles = [
+    path.resolve(FRONTEND_ROOT, 'src/components/OperationalDashboard.tsx'),
+    path.resolve(FRONTEND_ROOT, 'src/components/HeroSection.tsx'),
+    path.resolve(FRONTEND_ROOT, 'src/components/AboutAndWorkflowSection.tsx'),
+    path.resolve(FRONTEND_ROOT, 'src/components/IntelligenceFlowDiagram.tsx'),
+    path.resolve(FRONTEND_ROOT, 'src/components/SiteFooter.tsx'),
+    path.resolve(FRONTEND_ROOT, 'src/components/analysis/AiAnalysisPanel.tsx'),
+  ];
+  for (const filePath of srcFiles) {
+    const content = await fs.readFile(filePath, 'utf8');
+    assert.equal(
+      /Amazon Bedrock|Phase 2/i.test(content),
+      false,
+      `Found outdated Bedrock/Phase 2 copy in ${path.basename(filePath)}`
+    );
+  }
+  const footerContent = await fs.readFile(
+    path.resolve(FRONTEND_ROOT, 'src/components/SiteFooter.tsx'),
+    'utf8'
+  );
+  assert.match(footerContent, /Strands Agents \+ Groq API/);
+});
+
+test('HeroSection and OperationalDashboard tolerate undefined arrays and nested risk/AI fields without throwing', async () => {
+  const motionShimPlugin = {
+    name: 'motion-shim-crash-reg',
+    setup(build) {
+      build.onResolve({ filter: /^motion\/react$/ }, () => ({
+        path: 'motion-shim',
+        namespace: 'shim',
+      }));
+      build.onLoad({ filter: /^motion-shim$/, namespace: 'shim' }, () => ({
+        contents: `
+          import React from 'react';
+          export const AnimatePresence = ({ children }) => React.createElement(React.Fragment, null, children);
+          export const motion = new Proxy({}, {
+            get: (_target, prop) => ({ children, ...rest }) => React.createElement(prop, rest, children)
+          });
+        `,
+        loader: 'js',
+      }));
+    },
+  };
+
+  const tmpHero = path.join(__dirname, `.tmp-hero-${Date.now()}.mjs`);
+  const tmpDash = path.join(__dirname, `.tmp-dash-reg-${Date.now()}.mjs`);
+  await esbuild.build({
+    entryPoints: [path.join(FRONTEND_ROOT, 'src/components/HeroSection.tsx')],
+    bundle: true,
+    outfile: tmpHero,
+    format: 'esm',
+    platform: 'node',
+    external: ['react', 'react-dom', 'lucide-react'],
+    plugins: [motionShimPlugin],
+  });
+  await esbuild.build({
+    entryPoints: [path.join(FRONTEND_ROOT, 'src/components/OperationalDashboard.tsx')],
+    bundle: true,
+    outfile: tmpDash,
+    format: 'esm',
+    platform: 'node',
+    external: ['react', 'react-dom', 'lucide-react'],
+    plugins: [motionShimPlugin],
+  });
+  const { HeroSection } = await import(pathToFileURL(tmpHero).href);
+  const { OperationalDashboard } = await import(pathToFileURL(tmpDash).href);
+  await fs.rm(tmpHero, { force: true });
+  await fs.rm(tmpDash, { force: true });
+
+  const shipment = createMockShipmentResponse().shipment;
+  const heroHtml = renderToStaticMarkup(
+    React.createElement(HeroSection, {
+      onExplore: () => {},
+      onViewDashboard: () => {},
+      shipment,
+      readings: undefined,
+      latestReading: null,
+      riskAssessment: {
+        ...createMockRiskAssessment(),
+        excursions_detected: undefined,
+      },
+    })
+  );
+  assert.match(heroHtml, /Temperature Monitoring/);
+
+  const dashHtml = renderToStaticMarkup(
+    React.createElement(OperationalDashboard, {
+      initialTab: 'ai-insights',
+      shipment,
+      latestReading: null,
+      readings: undefined,
+      responseOptions: undefined,
+      decisions: undefined,
+      hardwareReadings: undefined,
+      riskAssessment: {
+        ...createMockRiskAssessment(),
+        excursions_detected: undefined,
+        available_evidence: undefined,
+        missing_information: undefined,
+        limitations: undefined,
+      },
+      agentAnalysis: {
+        status: 'completed',
+        configured: true,
+        provider: 'Strands Agents + Groq API',
+        model_id: 'openai/gpt-oss-20b',
+        replay_id: shipment.active_replay_id,
+        evaluated_at: '2026-12-20T10:00:00Z',
+        message: 'Completed',
+        findings: undefined,
+        evidence_retrieved: undefined,
+        recommended_options: undefined,
+        missing_information: undefined,
+        uncertainty_and_limitations: undefined,
+        required_setup_steps: undefined,
+      },
+      selectedOption: null,
+      onSelectOption: () => {},
+      loading: false,
+      replaying: false,
+      analyzing: false,
+      submittingDecision: false,
+      simSubmitting: false,
+      simStatus: 'idle',
+      simPreset: 'fog_delay',
+      simStepIndex: 0,
+      errorMessage: null,
+      approvalError: null,
+      setApprovalError: () => {},
+      replayBanner: null,
+      latestSavedDecision: null,
+      onReplayScenario: async () => null,
+      onStartLiveSimulation: async () => {},
+      onPauseSimulation: () => {},
+      onResumeSimulation: () => {},
+      onResetSimulation: async () => {},
+      onSubmitManualSimulatedReading: async () => null,
+      onSaveBoundaries: async () => true,
+      onTriggerAnalysis: async () => {},
+      onSubmitApproval: async () => null,
+    })
+  );
+  assert.match(dashHtml, /Frostwatch AI Insights/);
+});
+
+test('useFrostwatchDashboard safely handles malformed non-JSON responses and missing arrays', async () => {
+  // Case 1: HTML fallback returned instead of JSON (e.g. missing VITE_API_BASE_URL)
+  const htmlApiMock = {
+    async getShipment() {
+      return '<!doctype html><html><body>SPA</body></html>';
+    },
+    async getReadings() {
+      return '<!doctype html><html><body>SPA</body></html>';
+    },
+    async getRisk() {
+      return '<!doctype html><html><body>SPA</body></html>';
+    },
+    async getDecisions() {
+      return '<!doctype html><html><body>SPA</body></html>';
+    },
+  };
+
+  const { renderHook: renderHtmlHook, effects: htmlEffects } =
+    await loadHookWithHarness(htmlApiMock);
+  let htmlHook = renderHtmlHook();
+  htmlEffects[0].fn();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  htmlHook = renderHtmlHook();
+
+  assert.equal(htmlHook.loading, false);
+  assert.equal(htmlHook.shipment, null);
+  assert.ok(Array.isArray(htmlHook.readings));
+  assert.equal(htmlHook.readings.length, 0);
+  assert.ok(htmlHook.errorMessage && htmlHook.errorMessage.includes('did not return valid shipment'));
+
+  // Case 2: Valid shipment with undefined arrays in API responses
+  const partialApiMock = {
+    async getShipment() {
+      return {
+        ...createMockShipmentResponse(),
+        response_options: undefined,
+      };
+    },
+    async getReadings() {
+      return { shipment_id: 'FW-001', count: 0, readings: undefined };
+    },
+    async getRisk() {
+      return {
+        assessment: {
+          ...createMockRiskAssessment(),
+          excursions_detected: undefined,
+          available_evidence: undefined,
+          missing_information: undefined,
+          limitations: undefined,
+          temperature_trend: undefined,
+        },
+      };
+    },
+    async getDecisions() {
+      return { shipment_id: 'FW-001', count: 0, decisions: undefined };
+    },
+  };
+
+  const { renderHook: renderPartialHook, effects: partialEffects } =
+    await loadHookWithHarness(partialApiMock);
+  let partialHook = renderPartialHook();
+  partialEffects[0].fn();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  partialHook = renderPartialHook();
+
+  assert.equal(partialHook.errorMessage, null);
+  assert.ok(Array.isArray(partialHook.readings));
+  assert.ok(Array.isArray(partialHook.responseOptions));
+  assert.ok(Array.isArray(partialHook.decisions));
+  assert.ok(Array.isArray(partialHook.riskAssessment?.excursions_detected));
+  assert.equal(partialHook.riskAssessment?.temperature_trend?.direction, 'insufficient_data');
+});
+
+test('apiClient resolves API Gateway URL in production, prevents Amplify fallback, avoids /api/v1 duplication, and preserves local dev', async () => {
+  // 1. Test bundle built WITH production VITE_API_BASE_URL
+  const prodConfiguredFile = path.join(__dirname, `.tmp-api-prod-${Date.now()}.mjs`);
+  await esbuild.build({
+    entryPoints: [path.join(FRONTEND_ROOT, 'src/services/apiClient.ts')],
+    bundle: true,
+    outfile: prodConfiguredFile,
+    format: 'esm',
+    platform: 'node',
+    packages: 'external',
+    define: {
+      'import.meta.env.PROD': 'true',
+      'import.meta.env.VITE_API_BASE_URL': JSON.stringify(
+        'https://w41p7mnde5.execute-api.ap-south-2.amazonaws.com'
+      ),
+    },
+  });
+
+  let prodMod;
+  try {
+    prodMod = await import(pathToFileURL(prodConfiguredFile).href);
+  } finally {
+    await fs.rm(prodConfiguredFile, { force: true });
+  }
+
+  assert.equal(
+    prodMod.apiConfig.baseURL,
+    'https://w41p7mnde5.execute-api.ap-south-2.amazonaws.com/api/v1'
+  );
+  assert.equal(prodMod.apiConfig.configError, null);
+
+  // Verify resolveApiConfig normalizes trailing slashes & avoids /api/v1 duplication
+  assert.deepEqual(
+    prodMod.resolveApiConfig({
+      viteApiBaseUrl: 'https://w41p7mnde5.execute-api.ap-south-2.amazonaws.com/',
+      isProd: true,
+    }),
+    {
+      baseURL: 'https://w41p7mnde5.execute-api.ap-south-2.amazonaws.com/api/v1',
+      configError: null,
+    }
+  );
+  assert.deepEqual(
+    prodMod.resolveApiConfig({
+      viteApiBaseUrl: 'https://w41p7mnde5.execute-api.ap-south-2.amazonaws.com/api/v1/',
+      isProd: true,
+    }),
+    {
+      baseURL: 'https://w41p7mnde5.execute-api.ap-south-2.amazonaws.com/api/v1',
+      configError: null,
+    }
+  );
+
+  // Missing production env var -> clear error and baseURL null (never /api/v1 or window.location.origin)
+  const missingProd = prodMod.resolveApiConfig({ viteApiBaseUrl: '', isProd: true });
+  assert.equal(missingProd.baseURL, null);
+  assert.match(missingProd.configError ?? '', /VITE_API_BASE_URL is missing/);
+
+  // Amplify origin in production -> rejected cleanly
+  const amplifyProd = prodMod.resolveApiConfig({
+    viteApiBaseUrl: 'https://frostwatch.amplify.app/api/v1',
+    isProd: true,
+    currentOrigin: 'https://frostwatch.amplify.app',
+  });
+  assert.equal(amplifyProd.baseURL, null);
+  assert.match(amplifyProd.configError ?? '', /Amplify hosting origin/);
+
+  // Local dev continues to use local proxy '/api/v1' or explicit local backend URL
+  assert.deepEqual(prodMod.resolveApiConfig({ viteApiBaseUrl: '', isProd: false }), {
+    baseURL: '/api/v1',
+    configError: null,
+  });
+  assert.deepEqual(
+    prodMod.resolveApiConfig({ viteApiBaseUrl: 'http://127.0.0.1:8000', isProd: false }),
+    {
+      baseURL: 'http://127.0.0.1:8000/api/v1',
+      configError: null,
+    }
+  );
+
+  // Remove dead adapter block below and verify via customAxiosShim capture
+  const _noop = 0;
+  const customAxiosShim = {
+    name: 'axios-capture',
+    setup(build) {
+      build.onResolve({ filter: /^axios$/ }, () => ({
+        path: 'axios-capture',
+        namespace: 'shim',
+      }));
+      build.onLoad({ filter: /^axios-capture$/, namespace: 'shim' }, () => ({
+        contents: `
+          export default {
+            create(cfg) {
+              const interceptors = [];
+              return {
+                interceptors: { request: { use: (fn) => interceptors.push(fn) } },
+                async get(url, opts) {
+                  let reqCfg = { baseURL: cfg.baseURL, url, ...(opts || {}) };
+                  for (const fn of interceptors) reqCfg = await fn(reqCfg);
+                  const resolved = (reqCfg.baseURL || '') + url;
+                  globalThis.__FW_CAPTURE_URLS__.push(resolved);
+                  return { data: { shipment: { shipment_id: 'FW-001' }, latest_reading: null, readings_count: 0, configured_boundaries: {}, response_options: [] } };
+                },
+                async post(url, body, opts) { return this.get(url, opts); },
+                async patch(url, body, opts) { return this.get(url, opts); }
+              };
+            },
+            isAxiosError: () => false
+          };
+        `,
+        loader: 'js',
+      }));
+    },
+  };
+
+  globalThis.__FW_CAPTURE_URLS__ = [];
+  const captureProdFile = path.join(__dirname, `.tmp-api-cap-${Date.now()}.mjs`);
+  await esbuild.build({
+    entryPoints: [path.join(FRONTEND_ROOT, 'src/services/apiClient.ts')],
+    bundle: true,
+    outfile: captureProdFile,
+    format: 'esm',
+    platform: 'node',
+    plugins: [customAxiosShim],
+    define: {
+      'import.meta.env.PROD': 'true',
+      'import.meta.env.VITE_API_BASE_URL': JSON.stringify(
+        'https://w41p7mnde5.execute-api.ap-south-2.amazonaws.com/'
+      ),
+    },
+  });
+  const capProd = await import(pathToFileURL(captureProdFile).href);
+  await fs.rm(captureProdFile, { force: true });
+  await capProd.frostwatchApi.getShipment('FW-001');
+  assert.equal(globalThis.__FW_CAPTURE_URLS__.length, 1);
+  assert.equal(
+    globalThis.__FW_CAPTURE_URLS__[0],
+    'https://w41p7mnde5.execute-api.ap-south-2.amazonaws.com/api/v1/shipments/FW-001'
+  );
+  assert.equal(
+    globalThis.__FW_CAPTURE_URLS__.some((u) => u.includes('frostwatch.amplify.app')),
+    false
+  );
+
+  // Missing env in prod -> rejects cleanly without calling transport
+  globalThis.__FW_CAPTURE_URLS__ = [];
+  const captureMissingFile = path.join(__dirname, `.tmp-api-miss-${Date.now()}.mjs`);
+  await esbuild.build({
+    entryPoints: [path.join(FRONTEND_ROOT, 'src/services/apiClient.ts')],
+    bundle: true,
+    outfile: captureMissingFile,
+    format: 'esm',
+    platform: 'node',
+    plugins: [customAxiosShim],
+    define: {
+      'import.meta.env.PROD': 'true',
+      'import.meta.env.VITE_API_BASE_URL': '""',
+    },
+  });
+  const capMissing = await import(pathToFileURL(captureMissingFile).href);
+  await fs.rm(captureMissingFile, { force: true });
+  await assert.rejects(
+    () => capMissing.frostwatchApi.getShipment('FW-001'),
+    /VITE_API_BASE_URL is missing/
+  );
+  assert.equal(globalThis.__FW_CAPTURE_URLS__.length, 0);
+  delete globalThis.__FW_CAPTURE_URLS__;
+});

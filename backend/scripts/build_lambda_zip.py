@@ -36,6 +36,7 @@ LINUX_PACKAGES = [
     "pydantic-core>=2.23.0,<3.0.0",
     "pydantic-settings>=2.6.0,<3.0.0",
     "boto3>=1.35.0,<2.0.0",
+    "awscrt>=0.23.0,<1.0.0",
     "openai>=1.68.0,<4.0.0",
     "anyio>=4.9,<5.0",
     "docstring-parser>=0.15,<1.0",
@@ -231,7 +232,7 @@ def build_zip() -> int:
     for so_file in so_files:
         _verify_elf_x86_64(so_file)
 
-    for required in REQUIRED_ZIP_ENTRIES:
+    for required in (*REQUIRED_ZIP_ENTRIES, "awscrt/__init__.py"):
         if not (BUILD_DIR / required).exists():
             raise RuntimeError(f"Required runtime file missing: {required}")
 

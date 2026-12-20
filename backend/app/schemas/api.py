@@ -46,6 +46,22 @@ class StartScenarioRequest(BaseModel):
         max_length=64,
         description="Optional shipment identifier (defaults to FW-001)",
     )
+    ambient_temp_c: float | None = Field(
+        default=None,
+        ge=-40.0,
+        le=55.0,
+        description="Optional simulated ambient temperature in Celsius",
+    )
+    delay_minutes: int | None = Field(
+        default=None,
+        ge=0,
+        le=1440,
+        description="Optional simulated fog delay duration in minutes",
+    )
+    vary_ambient: bool = Field(
+        default=False,
+        description="Whether to vary simulated ambient temperature across steps",
+    )
 
 
 class StartScenarioResponse(BaseModel):
