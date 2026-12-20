@@ -468,7 +468,7 @@ def test_sam_template_iam_permissions_env_vars_and_package_exclusions():
         for line in samignore_path.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     }
-    assert {".env", ".env.*", ".venv", "data", "tests"}.issubset(samignore_lines)
+    assert {".env", ".env.*", ".venv", "data", "tests", "*.pth", "pywin32*", "win32", "*.pyd", "*.dll", "*.exe"}.issubset(samignore_lines)
 
     infra_samignore = repo_root / "infrastructure" / ".samignore"
     assert infra_samignore.exists()
@@ -493,7 +493,7 @@ def test_sam_template_iam_permissions_env_vars_and_package_exclusions():
         for line in lambda_reqs_path.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     }
-    assert {"openai", "mangum", "fastapi", "strands-agents", "boto3"}.issubset(
+    assert {"openai", "mangum", "fastapi", "pydantic", "pydantic-core", "strands-agents", "boto3"}.issubset(
         lambda_req_names
     )
     assert "google-genai" not in lambda_req_names
@@ -508,6 +508,119 @@ def test_sam_template_iam_permissions_env_vars_and_package_exclusions():
     step_runs = "\n".join(str(step.get("run", "")) for step in build_job["steps"])
     assert "sam build --template-file infrastructure/template.yaml" in step_runs
     assert "--use-container" not in step_runs
+    assert "build_lambda_zip.py --verify-zip dist/frostwatch-lambda-linux-x86_64.zip" in step_runs
+    assert "python -I -" in step_runs
     assert "from pydantic_core._pydantic_core import ArgsKwargs" in step_runs
     assert "from app.lambda_handler import handler" in step_runs
     assert (repo_root / "backend" / "scripts" / "build_lambda_zip.py").exists()
+
+
+def _load_build_lambda_zip_module():
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "build_lambda_zip.py"
+    spec = importlib.util.spec_from_file_location("build_lambda_zip", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _valid_elf_x86_64_stub() -> bytes:
+    # Minimal 24-byte 64-bit ELF header targeting EM_X86_64 (62)
+    return b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + b"\x3e\x00" + b"\x00" * 4
+
+
+def _write_minimal_valid_lambda_zip(zip_path: Path, extra_entries: dict[str, bytes] | None = None) -> None:
+    import zipfile
+
+    entries: dict[str, bytes] = {
+        "app/lambda_handler.py": b"handler = None\n",
+        "app/agent/groq_agent.py": b"",
+        "strands/models/openai.py": b"",
+        "openai/__init__.py": b"",
+        "mangum/__init__.py": b"",
+        "pydantic/__init__.py": b"",
+        "pydantic_core/__init__.py": b"",
+        "pydantic_core/_pydantic_core.cpython-311-x86_64-linux-gnu.so": _valid_elf_x86_64_stub(),
+    }
+    if extra_entries:
+        entries.update(extra_entries)
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+
+
+def test_lambda_zip_verifier_rejects_pywin32_pth_and_windows_artifacts(tmp_path: Path):
+    mod = _load_build_lambda_zip_module()
+
+    clean_zip = tmp_path / "clean-linux.zip"
+    _write_minimal_valid_lambda_zip(clean_zip)
+    stats = mod.verify_lambda_zip(clean_zip)
+    assert stats["elf_so_files"] == 1
+
+    contaminated_cases = [
+        ("pywin32.pth", {"pywin32.pth": b"import pywin32_bootstrap\n"}),
+        ("nested.pth", {"subdir/custom.pth": b"import something\n"}),
+        (
+            "windows.pyd",
+            {"pydantic_core/_pydantic_core.cp311-win_amd64.pyd": b"MZ"},
+        ),
+        ("windows.dll", {"pythoncom311.dll": b"MZ"}),
+        ("win32 package", {"win32/win32api.py": b""}),
+        ("pywin32_system32", {"pywin32_system32/pywintypes311.py": b""}),
+        ("pywin32 dist-info", {"pywin32-311.dist-info/METADATA": b"Name: pywin32\n"}),
+        ("non-elf .so", {"pydantic_core/_pydantic_core.cpython-311-x86_64-linux-gnu.so": b"MZnotelf"}),
+    ]
+    for idx, (label, extra) in enumerate(contaminated_cases):
+        bad_zip = tmp_path / f"bad-{idx}.zip"
+        _write_minimal_valid_lambda_zip(bad_zip, extra_entries=extra)
+        with pytest.raises(RuntimeError, match="."):
+            mod.verify_lambda_zip(bad_zip)
+
+    # Staging cleaner strips Windows packages, .pth files, and .pyd/.dll binaries
+    stage = tmp_path / "stage"
+    (stage / "win32").mkdir(parents=True)
+    (stage / "win32" / "win32api.py").write_text("", encoding="utf-8")
+    (stage / "pywin32_system32").mkdir()
+    (stage / "pywin32-311.dist-info").mkdir()
+    (stage / "pywin32.pth").write_text("import pywin32_bootstrap\n", encoding="utf-8")
+    (stage / "foo.pyd").write_bytes(b"MZ")
+    (stage / "bar.dll").write_bytes(b"MZ")
+    (stage / "app").mkdir()
+    (stage / "app" / "lambda_handler.py").write_text("handler = None\n", encoding="utf-8")
+
+    mod.strip_forbidden_build_artifacts(stage)
+    assert not (stage / "pywin32.pth").exists()
+    assert not (stage / "foo.pyd").exists()
+    assert not (stage / "bar.dll").exists()
+    assert not (stage / "win32").exists()
+    assert not (stage / "pywin32_system32").exists()
+    assert not (stage / "pywin32-311.dist-info").exists()
+    assert (stage / "app" / "lambda_handler.py").exists()
+
+
+def test_built_lambda_zip_artifact_contains_linux_pydantic_core_and_zero_windows_files():
+    import zipfile
+
+    repo_root = Path(__file__).resolve().parents[2]
+    zip_path = repo_root / "dist" / "frostwatch-lambda-linux-x86_64.zip"
+    if not zip_path.exists():
+        pytest.skip("Local dist/frostwatch-lambda-linux-x86_64.zip not built in this checkout.")
+
+    mod = _load_build_lambda_zip_module()
+    stats = mod.verify_lambda_zip(zip_path)
+    assert stats["total_files"] > 0
+    assert stats["elf_so_files"] >= 1
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = zf.namelist()
+    assert not any(n.endswith(".pth") for n in names)
+    assert not any("pywin32" in n.lower() for n in names)
+    assert not any(n.lower().endswith((".pyd", ".dll", ".exe")) for n in names)
+    assert any(
+        n.startswith("pydantic_core/_pydantic_core") and "x86_64-linux-gnu.so" in n
+        for n in names
+    )
+    assert "app/lambda_handler.py" in names

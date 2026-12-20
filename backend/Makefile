@@ -1,3 +1,3 @@
 build-FrostWatchApiFunction:
 	python -m pip install --no-cache-dir -r requirements-lambda.txt -t "$(ARTIFACTS_DIR)"
-	python -c "import pathlib, shutil; src=pathlib.Path('app'); dst=pathlib.Path(r'$(ARTIFACTS_DIR)')/'app'; shutil.copytree(src,dst,dirs_exist_ok=True); [shutil.rmtree(p) for p in dst.rglob('__pycache__') if p.is_dir()]"
+	python -c "import pathlib, shutil; art=pathlib.Path(r'$(ARTIFACTS_DIR)'); src=pathlib.Path('app'); dst=art/'app'; shutil.copytree(src,dst,dirs_exist_ok=True); [shutil.rmtree(p) for p in art.rglob('__pycache__') if p.is_dir()]; [p.unlink() for ext in ('*.pth','*.pyd','*.dll','*.exe') for p in art.rglob(ext) if p.is_file()]; [shutil.rmtree(p) for d in ('win32','win32com','win32comext','pywin32_system32','pythonwin','isapi','adodbapi') for p in [art/d] if p.is_dir()]; [shutil.rmtree(p) for p in art.glob('pywin32*') if p.is_dir()]"

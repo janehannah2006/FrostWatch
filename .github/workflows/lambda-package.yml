@@ -55,45 +55,67 @@ jobs:
       - name: Validate built SAM template
         run: sam validate --template-file .aws-sam/build/template.yaml --region ap-south-2
 
-      - name: Verify Linux x86_64 dependencies, handler, and exclusions
+      - name: Create downloadable Lambda zip deployment artifact
+        run: |
+          mkdir -p dist
+          python - <<'PY'
+          import pathlib
+          import zipfile
+
+          src = pathlib.Path(".aws-sam/build/FrostWatchApiFunction")
+          assert src.is_dir(), "Built FrostWatchApiFunction directory missing"
+          out_zip = pathlib.Path("dist/frostwatch-lambda-linux-x86_64.zip")
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for path in sorted(src.rglob("*")):
+                  if path.is_file():
+                      zf.write(path, path.relative_to(src))
+          print(f"Created {out_zip} ({out_zip.stat().st_size / (1024 * 1024):.2f} MB)")
+          PY
+
+      - name: Inspect final ZIP for Windows contamination and Linux x86_64 ELF wheels
+        run: python backend/scripts/build_lambda_zip.py --verify-zip dist/frostwatch-lambda-linux-x86_64.zip
+
+      - name: Extract final ZIP and verify isolated Python 3.11 imports & handler
         env:
-          PYTHONPATH: .aws-sam/build/FrostWatchApiFunction
           FROSTWATCH_AI_ENABLED: "false"
         run: |
-          python - <<'PY'
+          rm -rf /tmp/lambda-zip-verify
+          mkdir -p /tmp/lambda-zip-verify
+          python -m zipfile -e dist/frostwatch-lambda-linux-x86_64.zip /tmp/lambda-zip-verify
+          python -I - <<'PY'
           import json
           import pathlib
+          import site
           import sys
 
-          pkg = pathlib.Path(".aws-sam/build/FrostWatchApiFunction")
-          assert pkg.is_dir(), "Built FrostWatchApiFunction directory missing"
+          zip_root = pathlib.Path("/tmp/lambda-zip-verify").resolve()
+          # Keep only stdlib + extracted final ZIP directory so host site-packages cannot mask missing libs.
+          sys.path = [p for p in sys.path if "site-packages" not in p and "dist-packages" not in p]
+          site.addsitedir(str(zip_root))
+          sys.path.insert(0, str(zip_root))
 
-          # 1. Verify no Windows-only binaries, dev packages, tests, SQLite DBs, or .env files
-          forbidden_dirs = ["data", "tests", "scripts", "pytest", "_pytest", "pywin32_system32", "win32"]
-          for name in forbidden_dirs:
-              assert not (pkg / name).exists(), f"Forbidden directory/package found: {name}"
+          # Explicit Import Check 1: pydantic_core._pydantic_core.ArgsKwargs
+          try:
+              import pydantic_core._pydantic_core as pc_ext
+              from pydantic_core._pydantic_core import ArgsKwargs
+          except Exception as exc:
+              raise SystemExit(f"IMPORT CHECK 1 FAILED (pydantic_core._pydantic_core.ArgsKwargs): {exc}") from exc
 
-          pyd_files = list(pkg.rglob("*.pyd"))
-          dll_files = list(pkg.rglob("*.dll"))
-          env_files = [p for p in pkg.rglob(".env*") if p.is_file()]
-          pth_files = [p for p in pkg.rglob("pywin32*.pth")]
-          assert not pyd_files, f"Windows .pyd files found: {pyd_files}"
-          assert not dll_files, f"Windows .dll files found: {dll_files}"
-          assert not env_files, f".env files found in build: {env_files}"
-          assert not pth_files, f"pywin32 .pth files found: {pth_files}"
+          ext_path = pathlib.Path(pc_ext.__file__).resolve()
+          assert ext_path.is_relative_to(zip_root), f"pydantic_core loaded outside ZIP: {ext_path}"
+          assert "x86_64-linux-gnu.so" in ext_path.name, f"Unexpected binary extension: {ext_path}"
+          assert ArgsKwargs is not None
 
-          # 2. Verify Linux x86_64 shared objects exist (especially pydantic_core)
-          so_files = list(pkg.rglob("*.so"))
-          assert any("_pydantic_core" in f.name and "x86_64-linux-gnu" in f.name for f in so_files), (
-              f"Missing Linux x86_64 pydantic_core .so in {so_files}"
-          )
+          # Explicit Import Check 2: app.lambda_handler.handler (+ Strands/Groq agent module)
+          try:
+              from app.agent.groq_agent import GroqStrandsColdChainAgent
+              from app.lambda_handler import handler
+          except Exception as exc:
+              raise SystemExit(f"IMPORT CHECK 2 FAILED (app.lambda_handler.handler): {exc}") from exc
 
-          # 3. Import pydantic_core._pydantic_core (ArgsKwargs) and Mangum Lambda handler in Linux Python 3.11
-          import pydantic_core._pydantic_core as pc_ext
-          from pydantic_core._pydantic_core import ArgsKwargs
-          from app.lambda_handler import handler
-
-          assert hasattr(pc_ext, "ArgsKwargs") and ArgsKwargs is not None
+          import app.lambda_handler as lh_mod
+          assert pathlib.Path(lh_mod.__file__).resolve().is_relative_to(zip_root)
+          assert GroqStrandsColdChainAgent is not None
 
           health_event = {
               "version": "2.0",
@@ -112,23 +134,7 @@ jobs:
           assert res["statusCode"] == 200, res
           body = json.loads(res["body"])
           assert body["status"] == "ok", body
-          print("Verified Linux pydantic_core ArgsKwargs + Lambda handler:", body)
-          PY
-
-      - name: Create downloadable Lambda zip deployment artifact
-        run: |
-          mkdir -p dist
-          python - <<'PY'
-          import pathlib
-          import zipfile
-
-          src = pathlib.Path(".aws-sam/build/FrostWatchApiFunction")
-          out_zip = pathlib.Path("dist/frostwatch-lambda-linux-x86_64.zip")
-          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              for path in sorted(src.rglob("*")):
-                  if path.is_file():
-                      zf.write(path, path.relative_to(src))
-          print(f"Created {out_zip} ({out_zip.stat().st_size / (1024 * 1024):.2f} MB)")
+          print("Verified isolated final-ZIP imports (ArgsKwargs + handler):", ext_path.name, body)
           PY
 
       - name: Upload Lambda deployment zip artifact
