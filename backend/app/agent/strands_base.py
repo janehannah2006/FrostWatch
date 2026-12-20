@@ -410,6 +410,20 @@ class StrandsColdChainAgentBase(ColdChainAgentInterface):
 
         return validated
 
+    def _prepare_invocation(
+        self,
+        context: AgentAnalysisContext,
+        tools_called: List[str],
+    ) -> tuple[List[Callable[..., Any]], str, str, int]:
+        """Prepare tools, system prompt, user prompt, and max turns for Strands execution."""
+        tools = create_cold_chain_tools(
+            shipment_repo=self.shipment_repo,
+            reading_repo=self.reading_repo,
+            risk_engine=self.risk_engine,
+            tool_trace=tools_called,
+        )
+        return tools, SYSTEM_PROMPT, self._build_prompt(context), 6
+
     def analyze(self, context: AgentAnalysisContext) -> AgentAnalysisResult:
         """Execute Strands analysis synchronously."""
         return asyncio.run(self.analyze_async(context))
@@ -417,36 +431,32 @@ class StrandsColdChainAgentBase(ColdChainAgentInterface):
     async def analyze_async(self, context: AgentAnalysisContext) -> AgentAnalysisResult:
         """Invoke the real Strands Agent asynchronously with registered backend tools."""
         tools_called: List[str] = []
-        prompt = self._build_prompt(context)
 
         try:
             model = self._build_model()
-            tools = create_cold_chain_tools(
-                shipment_repo=self.shipment_repo,
-                reading_repo=self.reading_repo,
-                risk_engine=self.risk_engine,
-                tool_trace=tools_called,
+            tools, system_prompt, prompt, max_turns = self._prepare_invocation(
+                context, tools_called
             )
 
             if self._agent_factory is not None:
                 agent = self._agent_factory(
                     model=model,
                     tools=tools,
-                    system_prompt=SYSTEM_PROMPT,
+                    system_prompt=system_prompt,
                     structured_output_model=BedrockStructuredAnalysisOutput,
                 )
             else:
                 agent = Agent(
                     model=model,
                     tools=tools,
-                    system_prompt=SYSTEM_PROMPT,
+                    system_prompt=system_prompt,
                     structured_output_model=BedrockStructuredAnalysisOutput,
                     callback_handler=None,
                     retry_strategy=self._build_retry_strategy(),
                 )
 
             invocation_limits = Limits(
-                turns=6,
+                turns=max_turns,
                 output_tokens=self._invocation_output_limit,
                 total_tokens=self.max_total_tokens,
                 structured_output_attempts=1,

@@ -149,6 +149,23 @@ class _LocalDeterministicStrandsTestModel(Model):
             safety_notice=DEFAULT_SAFETY_NOTICE,
         ).model_dump(mode="json")
 
+    @staticmethod
+    def _extract_precollected_evidence(messages: Messages) -> dict[str, dict[str, Any]] | None:
+        marker = "PRECOLLECTED_EVIDENCE_JSON:\n"
+        for msg in messages:
+            for block in msg.get("content", []):
+                text = block.get("text")
+                if isinstance(text, str) and marker in text:
+                    raw_json = text.split(marker, 1)[1].strip()
+                    parsed = json.loads(raw_json)
+                    return {
+                        "get_shipment_details": parsed["shipment_details"],
+                        "get_temperature_history": parsed["temperature_history"],
+                        "get_deterministic_risk_assessment": parsed["deterministic_risk_assessment"],
+                        "get_response_options": parsed["response_options"],
+                    }
+        return None
+
     async def stream(
         self,
         messages: Messages,
@@ -163,44 +180,49 @@ class _LocalDeterministicStrandsTestModel(Model):
         if self.raise_throttled:
             raise ModelThrottledException("Simulated local rate-limit")
 
-        if tool_specs and not self.captured_tool_specs:
-            self.captured_tool_specs = [spec["name"] for spec in tool_specs]
+        spec_names = [spec["name"] for spec in (tool_specs or [])]
+        if spec_names and not self.captured_tool_specs:
+            self.captured_tool_specs = spec_names
 
         results = self._extract_tool_results(messages)
         if not results:
-            # Turn 1: request all 4 FrostWatch evidence tools via real Strands tool loop
-            yield {"messageStart": {"role": "assistant"}}
-            tool_names = [
-                "get_shipment_details",
-                "get_temperature_history",
-                "get_deterministic_risk_assessment",
-                "get_response_options",
-            ]
-            for idx, tool_name in enumerate(tool_names):
-                tu_id = f"tu-{idx + 1}"
+            precollected = self._extract_precollected_evidence(messages)
+            if precollected is not None and "get_shipment_details" not in spec_names:
+                results = precollected
+            else:
+                # Turn 1: request all 4 FrostWatch evidence tools via real Strands tool loop
+                yield {"messageStart": {"role": "assistant"}}
+                tool_names = [
+                    "get_shipment_details",
+                    "get_temperature_history",
+                    "get_deterministic_risk_assessment",
+                    "get_response_options",
+                ]
+                for idx, tool_name in enumerate(tool_names):
+                    tu_id = f"tu-{idx + 1}"
+                    yield {
+                        "contentBlockStart": {
+                            "contentBlockIndex": idx,
+                            "start": {"toolUse": {"toolUseId": tu_id, "name": tool_name}},
+                        }
+                    }
+                    yield {
+                        "contentBlockDelta": {
+                            "contentBlockIndex": idx,
+                            "delta": {"toolUse": {"input": json.dumps({"shipment_id": "FW-001"})}},
+                        }
+                    }
+                    yield {"contentBlockStop": {"contentBlockIndex": idx}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
                 yield {
-                    "contentBlockStart": {
-                        "contentBlockIndex": idx,
-                        "start": {"toolUse": {"toolUseId": tu_id, "name": tool_name}},
+                    "metadata": {
+                        "usage": {"inputTokens": 200, "outputTokens": 80, "totalTokens": 280},
+                        "metrics": {"latencyMs": 5},
                     }
                 }
-                yield {
-                    "contentBlockDelta": {
-                        "contentBlockIndex": idx,
-                        "delta": {"toolUse": {"input": json.dumps({"shipment_id": "FW-001"})}},
-                    }
-                }
-                yield {"contentBlockStop": {"contentBlockIndex": idx}}
-            yield {"messageStop": {"stopReason": "tool_use"}}
-            yield {
-                "metadata": {
-                    "usage": {"inputTokens": 200, "outputTokens": 80, "totalTokens": 280},
-                    "metrics": {"latencyMs": 5},
-                }
-            }
-            return
+                return
 
-        # Turn 2: real tool results arrived from Strands ToolExecutor
+        # Single-pass pre-collected output or Turn 2 after tool results arrived
         self.observed_tool_results = results
         payload = self._build_grounded_output(results, unsafe_claim=self.unsafe_claim)
         yield {"messageStart": {"role": "assistant"}}
@@ -237,7 +259,7 @@ class _LocalDeterministicStrandsTestModel(Model):
         system_prompt: str | None = None,
         **kwargs: Any,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        results = self._extract_tool_results(prompt)
+        results = self._extract_tool_results(prompt) or self._extract_precollected_evidence(prompt) or {}
         self.observed_tool_results = results
         payload = self._build_grounded_output(results, unsafe_claim=self.unsafe_claim)
         yield {"output": output_model.model_validate(payload)}
@@ -363,7 +385,12 @@ def test_real_strands_agent_loop_supports_groq_provider_and_workflow(
         assert body["status"] == "completed"
         assert body["provider"] == "Strands Agents + Groq API"
         assert body["model_id"] == "openai/gpt-oss-20b"
-        assert len(body["tools_called"]) == 4
+        # Single-pass pre-collected evidence executes in 1 Groq request with zero redundant tool turns
+        assert model.stream_calls == 1
+        assert body["tools_called"] == []
+        assert "get_deterministic_risk_assessment" in model.observed_tool_results
+        assert "get_response_options" in model.observed_tool_results
+        assert len(model.observed_tool_results["get_response_options"]["response_options"]) == 3
 
         # Verify human approval still preserves deterministic snapshot alongside Groq analysis
         replay_id = client.get("/api/v1/shipments/FW-001").json()["shipment"]["active_replay_id"]
@@ -614,3 +641,259 @@ def test_groq_provider_configuration_strands_openai_model_and_error_translation(
     assert retry_strategy.is_retryable(transient_stream_err) is True
     assert retry_strategy.is_retryable(auth_err) is False
     assert retry_strategy.is_retryable(bad_req) is False
+
+
+def _make_rate_limit_throttle_exc(retry_after: str | None = None, header_name: str = "Retry-After") -> ModelThrottledException:
+    """Build a ModelThrottledException wrapping an HTTP 429 error with optional Retry-After header."""
+    headers = {header_name: retry_after} if retry_after is not None else {}
+    resp = type("FakeResponse", (), {"status_code": 429, "headers": headers})()
+    rate_err = type(
+        "RateLimitError",
+        (Exception,),
+        {"__module__": "openai._exceptions", "status_code": 429, "response": resp},
+    )("Rate limit exceeded (429)")
+    wrapper = ModelThrottledException("Rate limit exceeded (429)")
+    wrapper.__cause__ = rate_err
+    return wrapper
+
+
+def test_extract_retry_after_seconds_parses_headers_and_messages():
+    from email.utils import format_datetime
+    from datetime import datetime, timedelta, timezone
+    from app.agent.groq_agent import extract_retry_after_seconds
+
+    assert extract_retry_after_seconds(_make_rate_limit_throttle_exc("2.5")) == 2.5
+    assert extract_retry_after_seconds(_make_rate_limit_throttle_exc("750", "retry-after-ms")) == 0.75
+
+    future_dt = datetime.now(timezone.utc) + timedelta(seconds=6)
+    http_date_delay = extract_retry_after_seconds(_make_rate_limit_throttle_exc(format_datetime(future_dt)))
+    assert http_date_delay is not None and 3.0 <= http_date_delay <= 7.0
+
+    msg_only = ModelThrottledException("Please try again in 4.2s.")
+    assert extract_retry_after_seconds(msg_only) == 4.2
+    assert extract_retry_after_seconds(ModelThrottledException("throttled")) is None
+
+
+def test_groq_http_429_with_retry_after_recovers_and_succeeds(
+    test_db: SQLiteDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.agent.groq_agent import _GroqRetryStrategy
+
+    class _RecoveringGroqModel(_LocalDeterministicStrandsTestModel):
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            self.stream_calls += 1
+            if self.stream_calls == 1:
+                raise _make_rate_limit_throttle_exc("0.05")
+            precollected = self._extract_precollected_evidence(messages) or {}
+            self.observed_tool_results = precollected
+            payload = self._build_grounded_output(precollected, unsafe_claim=False)
+            yield {"messageStart": {"role": "assistant"}}
+            yield {
+                "contentBlockStart": {
+                    "contentBlockIndex": 0,
+                    "start": {"toolUse": {"toolUseId": "tu-1", "name": "BedrockStructuredAnalysisOutput"}},
+                }
+            }
+            yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": json.dumps(payload)}}}}
+            yield {"contentBlockStop": {"contentBlockIndex": 0}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "frostwatch-api")
+    model = _RecoveringGroqModel()
+
+    class _FastGroqAgent(GroqStrandsColdChainAgent):
+        def _build_retry_strategy(self):
+            return _GroqRetryStrategy(
+                max_attempts=3,
+                initial_delay=0.01,
+                max_delay=0.05,
+                max_total_wait_seconds=2.0,
+                max_retry_after_seconds=1.0,
+            )
+
+    app = _build_local_app(
+        test_db,
+        lambda sr, rr, re: _FastGroqAgent(
+            shipment_repo=sr,
+            reading_repo=rr,
+            risk_engine=re,
+            groq_api_key="dummy-groq-key",
+            groq_model_id="openai/gpt-oss-20b",
+            model_factory=lambda **_: model,
+        ),
+    )
+
+    with TestClient(app) as client:
+        client.post("/api/v1/scenario/start", json={"preset": "freeze_risk"})
+        res = client.post("/api/v1/shipments/FW-001/analyze", json={})
+        assert res.status_code == 200
+        body = res.json()["analysis"]
+        assert body["status"] == "completed"
+        assert body["analysis_status"] == "completed"
+        assert model.stream_calls == 2
+        assert client.get("/api/v1/shipments/FW-001/analyses").json()["count"] == 1
+
+    app.dependency_overrides.clear()
+    monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
+
+
+def test_groq_partial_success_200_then_429_respects_budget_and_exhausts_cleanly(
+    test_db: SQLiteDatabase,
+):
+    from app.agent.groq_agent import _GroqRetryStrategy
+
+    class _Partial200Then429Model(_LocalDeterministicStrandsTestModel):
+        def __init__(self, fail_limit: int) -> None:
+            super().__init__()
+            self.fail_limit = fail_limit
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            self.stream_calls += 1
+            if self.stream_calls == 1:
+                # Turn 1 succeeds with HTTP 200 prose response, prompting follow-up structured output turn
+                yield {"messageStart": {"role": "assistant"}}
+                yield {"contentBlockStart": {"contentBlockIndex": 0, "start": {"text": ""}}}
+                yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "Partial summary."}}}
+                yield {"contentBlockStop": {"contentBlockIndex": 0}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+                return
+            if self.stream_calls <= self.fail_limit:
+                raise _make_rate_limit_throttle_exc("0.01")
+            precollected = self._extract_precollected_evidence(messages) or {}
+            payload = self._build_grounded_output(precollected, unsafe_claim=False)
+            yield {"messageStart": {"role": "assistant"}}
+            yield {
+                "contentBlockStart": {
+                    "contentBlockIndex": 0,
+                    "start": {"toolUse": {"toolUseId": "tu-1", "name": "BedrockStructuredAnalysisOutput"}},
+                }
+            }
+            yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"toolUse": {"input": json.dumps(payload)}}}}
+            yield {"contentBlockStop": {"contentBlockIndex": 0}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+
+        async def structured_output(self, output_model, prompt, system_prompt=None, **kwargs):
+            self.stream_calls += 1
+            if self.stream_calls <= self.fail_limit:
+                raise _make_rate_limit_throttle_exc("0.01")
+            results = self._extract_precollected_evidence(prompt) or {}
+            payload = self._build_grounded_output(results, unsafe_claim=False)
+            yield {"output": output_model.model_validate(payload)}
+
+    # Case A: Partial HTTP 200 on Turn 1 followed by sustained HTTP 429 -> clean 503 model_unavailable
+    exhausted_model = _Partial200Then429Model(fail_limit=99)
+
+    class _BoundedGroqAgent(GroqStrandsColdChainAgent):
+        def _build_retry_strategy(self):
+            return _GroqRetryStrategy(
+                max_attempts=3,
+                initial_delay=0.01,
+                max_delay=0.02,
+                max_total_wait_seconds=1.0,
+                max_retry_after_seconds=0.5,
+            )
+
+    app = _build_local_app(
+        test_db,
+        lambda sr, rr, re: _BoundedGroqAgent(
+            shipment_repo=sr,
+            reading_repo=rr,
+            risk_engine=re,
+            groq_api_key="dummy-groq-key",
+            groq_model_id="openai/gpt-oss-20b",
+            model_factory=lambda **_: exhausted_model,
+        ),
+    )
+
+    with TestClient(app) as client:
+        client.post("/api/v1/scenario/start", json={"preset": "fog_delay"})
+        res = client.post("/api/v1/shipments/FW-001/analyze", json={})
+        assert res.status_code == 503
+        body = res.json()["analysis"]
+        assert body["status"] == "error"
+        assert body["analysis_status"] == "model_unavailable"
+        # No retry storm or unbounded loop
+        assert exhausted_model.stream_calls <= 4
+        assert client.get("/api/v1/shipments/FW-001/analyses").json()["count"] == 0
+
+    app.dependency_overrides.clear()
+
+
+def test_groq_exhausted_retries_and_oversized_retry_after_return_model_unavailable(
+    test_db: SQLiteDatabase,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.agent.groq_agent import _GroqRetryStrategy
+
+    class _Always429Model(_LocalDeterministicStrandsTestModel):
+        def __init__(self, retry_after: str | None) -> None:
+            super().__init__()
+            self.retry_after = retry_after
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            self.stream_calls += 1
+            raise _make_rate_limit_throttle_exc(self.retry_after)
+            yield  # pragma: no cover
+
+    # Case 1: Exhausts exactly 3 bounded attempts (initial + 2 retries) then returns model_unavailable
+    always_429 = _Always429Model(retry_after="0.01")
+
+    class _FastFailGroqAgent(GroqStrandsColdChainAgent):
+        def _build_retry_strategy(self):
+            return _GroqRetryStrategy(
+                max_attempts=3,
+                initial_delay=0.01,
+                max_delay=0.02,
+                max_total_wait_seconds=1.0,
+                max_retry_after_seconds=0.5,
+            )
+
+    app = _build_local_app(
+        test_db,
+        lambda sr, rr, re: _FastFailGroqAgent(
+            shipment_repo=sr,
+            reading_repo=rr,
+            risk_engine=re,
+            groq_api_key="dummy-groq-secret-123",
+            groq_model_id="openai/gpt-oss-20b",
+            model_factory=lambda **_: always_429,
+        ),
+    )
+
+    with TestClient(app) as client:
+        client.post("/api/v1/scenario/start", json={"preset": "fog_delay"})
+        res = client.post("/api/v1/shipments/FW-001/analyze", json={})
+        assert res.status_code == 503
+        body = res.json()["analysis"]
+        assert body["status"] == "error"
+        assert body["analysis_status"] == "model_unavailable"
+        assert "dummy-groq-secret-123" not in body["message"]
+        assert always_429.stream_calls == 3
+
+    app.dependency_overrides.clear()
+
+    # Case 2: Oversized Retry-After (e.g. 120s in Lambda) fails fast after 1 attempt without sleeping
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "frostwatch-api")
+    oversized_429 = _Always429Model(retry_after="120")
+    app_fast_fail = _build_local_app(
+        test_db,
+        lambda sr, rr, re: GroqStrandsColdChainAgent(
+            shipment_repo=sr,
+            reading_repo=rr,
+            risk_engine=re,
+            groq_api_key="dummy-groq-secret-123",
+            groq_model_id="openai/gpt-oss-20b",
+            timeout_seconds=25,
+            model_factory=lambda **_: oversized_429,
+        ),
+    )
+
+    with TestClient(app_fast_fail) as client:
+        res = client.post("/api/v1/shipments/FW-001/analyze", json={})
+        assert res.status_code == 503
+        assert res.json()["analysis"]["analysis_status"] == "model_unavailable"
+        assert oversized_429.stream_calls == 1
+
+    app_fast_fail.dependency_overrides.clear()
+    monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
