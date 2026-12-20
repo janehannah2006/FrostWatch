@@ -1,0 +1,147 @@
+name: FrostWatch Lambda Linux Package
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "backend/**"
+      - "infrastructure/**"
+      - ".github/workflows/lambda-package.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "backend/**"
+      - "infrastructure/**"
+      - ".github/workflows/lambda-package.yml"
+
+jobs:
+  build-lambda-linux-package:
+    name: Build & Verify Linux x86_64 Lambda Package (No Docker)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+
+      - name: Set up AWS SAM CLI (native Ubuntu, no Docker)
+        uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+
+      - name: Run backend test suite before packaging
+        env:
+          FROSTWATCH_AI_ENABLED: "false"
+          AWS_REGION: ""
+          BEDROCK_MODEL_ID: ""
+          AWS_PROFILE: ""
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pytest backend/tests -v
+
+      - name: Build FrostWatch SAM package natively on Ubuntu x86_64 (no Docker)
+        run: sam build --template-file infrastructure/template.yaml
+
+      - name: Validate built SAM template
+        run: sam validate --template-file .aws-sam/build/template.yaml --region ap-south-2
+
+      - name: Verify Linux x86_64 dependencies, handler, and exclusions
+        env:
+          PYTHONPATH: .aws-sam/build/FrostWatchApiFunction
+          FROSTWATCH_AI_ENABLED: "false"
+        run: |
+          python - <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          pkg = pathlib.Path(".aws-sam/build/FrostWatchApiFunction")
+          assert pkg.is_dir(), "Built FrostWatchApiFunction directory missing"
+
+          # 1. Verify no Windows-only binaries, dev packages, tests, SQLite DBs, or .env files
+          forbidden_dirs = ["data", "tests", "scripts", "pytest", "_pytest", "pywin32_system32", "win32"]
+          for name in forbidden_dirs:
+              assert not (pkg / name).exists(), f"Forbidden directory/package found: {name}"
+
+          pyd_files = list(pkg.rglob("*.pyd"))
+          dll_files = list(pkg.rglob("*.dll"))
+          env_files = [p for p in pkg.rglob(".env*") if p.is_file()]
+          pth_files = [p for p in pkg.rglob("pywin32*.pth")]
+          assert not pyd_files, f"Windows .pyd files found: {pyd_files}"
+          assert not dll_files, f"Windows .dll files found: {dll_files}"
+          assert not env_files, f".env files found in build: {env_files}"
+          assert not pth_files, f"pywin32 .pth files found: {pth_files}"
+
+          # 2. Verify Linux x86_64 shared objects exist (especially pydantic_core)
+          so_files = list(pkg.rglob("*.so"))
+          assert any("_pydantic_core" in f.name and "x86_64-linux-gnu" in f.name for f in so_files), (
+              f"Missing Linux x86_64 pydantic_core .so in {so_files}"
+          )
+
+          # 3. Import pydantic_core._pydantic_core (ArgsKwargs) and Mangum Lambda handler in Linux Python 3.11
+          import pydantic_core._pydantic_core as pc_ext
+          from pydantic_core._pydantic_core import ArgsKwargs
+          from app.lambda_handler import handler
+
+          assert hasattr(pc_ext, "ArgsKwargs") and ArgsKwargs is not None
+
+          health_event = {
+              "version": "2.0",
+              "routeKey": "GET /api/v1/health",
+              "rawPath": "/api/v1/health",
+              "rawQueryString": "",
+              "headers": {"accept": "application/json"},
+              "requestContext": {
+                  "http": {"method": "GET", "path": "/api/v1/health", "protocol": "HTTP/1.1", "sourceIp": "127.0.0.1"},
+                  "requestId": "ci-verify",
+                  "stage": "$default",
+              },
+              "isBase64Encoded": False,
+          }
+          res = handler(health_event, None)
+          assert res["statusCode"] == 200, res
+          body = json.loads(res["body"])
+          assert body["status"] == "ok", body
+          print("Verified Linux pydantic_core ArgsKwargs + Lambda handler:", body)
+          PY
+
+      - name: Create downloadable Lambda zip deployment artifact
+        run: |
+          mkdir -p dist
+          python - <<'PY'
+          import pathlib
+          import zipfile
+
+          src = pathlib.Path(".aws-sam/build/FrostWatchApiFunction")
+          out_zip = pathlib.Path("dist/frostwatch-lambda-linux-x86_64.zip")
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for path in sorted(src.rglob("*")):
+                  if path.is_file():
+                      zf.write(path, path.relative_to(src))
+          print(f"Created {out_zip} ({out_zip.stat().st_size / (1024 * 1024):.2f} MB)")
+          PY
+
+      - name: Upload Lambda deployment zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frostwatch-lambda-linux-x86_64-zip
+          path: dist/frostwatch-lambda-linux-x86_64.zip
+          if-no-files-found: error
+
+      - name: Upload SAM build artifact (.aws-sam/build)
+        uses: actions/upload-artifact@v4
+        with:
+          name: frostwatch-sam-build-linux-x86_64
+          path: .aws-sam/build/
+          include-hidden-files: true
+          if-no-files-found: error

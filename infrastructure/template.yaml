@@ -1,0 +1,197 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  FrostWatch AWS Lambda + HTTP API v2 deployment template.
+  Connects to existing DynamoDB tables (FrostWatchShipments and FrostWatchEvents)
+  in ap-south-2 using a dedicated least-privilege IAM execution role and Groq AI.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: production
+    AllowedValues:
+      - development
+      - staging
+      - production
+    Description: Runtime environment name passed to FROSTWATCH_ENV.
+
+  FunctionName:
+    Type: String
+    Default: frostwatch-api
+    Description: Name of the FrostWatch AWS Lambda function.
+
+  AwsRegion:
+    Type: String
+    Default: ap-south-2
+    Description: AWS region hosting existing DynamoDB tables (avoiding reserved AWS_REGION env var).
+
+  DynamoDBShipmentsTable:
+    Type: String
+    Default: FrostWatchShipments
+    Description: Name of the existing DynamoDB table for shipment records.
+
+  DynamoDBEventsTable:
+    Type: String
+    Default: FrostWatchEvents
+    Description: Name of the existing DynamoDB table for READING#, ANALYSIS#, and DECISION# records.
+
+  AiEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable or disable Groq AI analysis on demand.
+
+  GroqModelId:
+    Type: String
+    Default: openai/gpt-oss-20b
+    Description: Groq model identifier passed to GROQ_MODEL_ID.
+
+  GroqApiKey:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Groq API key (provide at deploy time without committing secrets).
+
+  CorsOrigins:
+    Type: String
+    Default: "http://localhost:5173,http://127.0.0.1:5173"
+    Description: Comma-separated allowed CORS origins for HTTP API and FastAPI.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+    Description: CloudWatch Logs retention period in days.
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Architectures:
+      - x86_64
+    MemorySize: 1024
+    Timeout: 30
+
+Resources:
+  FrostWatchLambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${FunctionName}-execution-role"
+      Description: Least-privilege execution role for FrostWatch Lambda (DynamoDB + CloudWatch Logs).
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowLambdaAssumeRole
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FrostWatchDynamoDBLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadWriteExistingFrostWatchTables
+                Effect: Allow
+                Action:
+                  - dynamodb:DescribeTable
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AwsRegion}:${AWS::AccountId}:table/${DynamoDBShipmentsTable}"
+                  - !Sub "arn:${AWS::Partition}:dynamodb:${AwsRegion}:${AWS::AccountId}:table/${DynamoDBEventsTable}"
+        - PolicyName: FrostWatchCloudWatchLogs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteLambdaLogGroup
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${FunctionName}"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${FunctionName}:*"
+
+  FrostWatchApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${FunctionName}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  FrostWatchHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: "$default"
+      CorsConfiguration:
+        AllowOrigins: !Split [",", !Ref CorsOrigins]
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+
+  FrostWatchApiFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: FrostWatchApiLogGroup
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      FunctionName: !Ref FunctionName
+      CodeUri: ../backend/
+      Handler: app.lambda_handler.handler
+      Role: !GetAtt FrostWatchLambdaExecutionRole.Arn
+      Description: FrostWatch FastAPI + Strands/Groq cold-chain triage backend via Mangum.
+      Environment:
+        Variables:
+          # AWS_REGION is reserved and injected automatically by AWS Lambda;
+          # FROSTWATCH_AWS_REGION ensures explicit ap-south-2 targeting without hitting reserved keys.
+          FROSTWATCH_ENV: !Ref EnvironmentName
+          FROSTWATCH_LOG_LEVEL: INFO
+          FROSTWATCH_API_PREFIX: /api/v1
+          FROSTWATCH_API_GATEWAY_BASE_PATH: /
+          FROSTWATCH_CORS_ORIGINS: !Ref CorsOrigins
+          FROSTWATCH_AWS_REGION: !Ref AwsRegion
+          DYNAMODB_TABLE_NAME: !Ref DynamoDBShipmentsTable
+          DYNAMODB_EVENTS_TABLE_NAME: !Ref DynamoDBEventsTable
+          FROSTWATCH_AI_ENABLED: !Ref AiEnabled
+          FROSTWATCH_AI_PROVIDER: groq
+          GROQ_MODEL_ID: !Ref GroqModelId
+          GROQ_API_KEY: !Ref GroqApiKey
+          FROSTWATCH_AI_TEMPERATURE: "0.1"
+          FROSTWATCH_AI_MAX_TOKENS: "1500"
+          FROSTWATCH_AI_MAX_TOTAL_TOKENS: "32000"
+          FROSTWATCH_AI_TIMEOUT_SECONDS: "25"
+      Events:
+        ApiProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FrostWatchHttpApi
+            Path: /{proxy+}
+            Method: ANY
+        ApiRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref FrostWatchHttpApi
+            Path: /
+            Method: ANY
+
+Outputs:
+  FrostWatchApiEndpoint:
+    Description: Invoke URL for the FrostWatch HTTP API.
+    Value: !Sub "https://${FrostWatchHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+
+  FrostWatchLambdaFunctionArn:
+    Description: ARN of the FrostWatch Lambda function.
+    Value: !GetAtt FrostWatchApiFunction.Arn
+
+  FrostWatchLambdaExecutionRoleArn:
+    Description: ARN of the dedicated least-privilege Lambda execution role.
+    Value: !GetAtt FrostWatchLambdaExecutionRole.Arn

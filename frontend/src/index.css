@@ -1,0 +1,91 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    background-color: #eef5ff;
+    color: #16263d;
+    font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    color-scheme: light;
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display {
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+}
+
+/* Subtle winter snowflake lattice + precision drafting grid behind the light-blue canvas */
+.frost-snowflake-canvas {
+  background-color: #edf4ff;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cg fill='none' stroke='%235689CE' stroke-opacity='0.14' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M30 14v32M16.1 22l27.8 16M43.9 22L16.1 38'/%3E%3Cpath d='M26.5 18.5L30 22l3.5-3.5M26.5 41.5L30 38l3.5 3.5M18.5 26.5l4.8-1-1.2-4.7M41.5 33.5l-4.8 1 1.2 4.7M41.5 26.5l-4.8-1 1.2-4.7M18.5 33.5l4.8 1-1.2 4.7'/%3E%3Ccircle cx='30' cy='30' r='2.2' fill='%23EDF4FF'/%3E%3C/g%3E%3Cg fill='none' stroke='%233A9E90' stroke-opacity='0.12' stroke-width='1.15' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M90 78v24M79.6 84l20.8 12M100.4 84L79.6 96'/%3E%3Cpath d='M87.4 81.5L90 84l2.6-2.5M87.4 98.5L90 96l2.6 2.5'/%3E%3Ccircle cx='90' cy='90' r='1.8' fill='%23EDF4FF'/%3E%3C/g%3E%3Ccircle cx='88' cy='28' r='1.5' fill='%235689CE' fill-opacity='0.14'/%3E%3Ccircle cx='24' cy='92' r='1.4' fill='%233A9E90' fill-opacity='0.14'/%3E%3C/svg%3E"),
+    linear-gradient(to right, rgba(37, 99, 235, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(37, 99, 235, 0.045) 1px, transparent 1px),
+    linear-gradient(180deg, #f3f8ff 0%, #e8f1fe 52%, #eff6ff 100%);
+  background-size: 120px 120px, 32px 32px, 32px 32px, 100% 100%;
+}
+
+@keyframes frostFlowMarquee {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+@keyframes frostFlowMarqueeReverse {
+  0% {
+    transform: translate3d(-50%, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.frost-marquee-track {
+  display: flex;
+  width: max-content;
+  animation: frostFlowMarquee 36s linear infinite;
+  will-change: transform;
+}
+
+.frost-marquee-track-slow {
+  display: flex;
+  width: max-content;
+  animation: frostFlowMarquee 44s linear infinite;
+  will-change: transform;
+}
+
+.frost-marquee-container:hover .frost-marquee-track,
+.frost-marquee-container:hover .frost-marquee-track-slow {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .frost-marquee-track,
+  .frost-marquee-track-slow {
+    animation: none;
+  }
+}

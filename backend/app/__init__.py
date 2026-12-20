@@ -1,0 +1,1 @@
+"""Frostwatch backend application package."""

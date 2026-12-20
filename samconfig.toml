@@ -1,0 +1,15 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "frostwatch-stack"
+resolve_s3 = true
+s3_prefix = "frostwatch-stack"
+region = "ap-south-2"
+profile = "frostwatch-dev"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+parameter_overrides = "EnvironmentName=\"production\" FunctionName=\"frostwatch-api\" AwsRegion=\"ap-south-2\" DynamoDBShipmentsTable=\"FrostWatchShipments\" DynamoDBEventsTable=\"FrostWatchEvents\" AiEnabled=\"true\" GroqModelId=\"openai/gpt-oss-20b\" CorsOrigins=\"http://localhost:5173,http://127.0.0.1:5173\" LogRetentionDays=\"14\""
+image_repositories = []
+
+[default.global.parameters]
+region = "ap-south-2"
